@@ -89,9 +89,11 @@ async function check(name, action) {
   emit({ test: name, result: 'PASS' });
 }
 
-async function request(route, { json, form, jar, method = 'POST' } = {}) {
+async function request(route, { json, form, jar, method = 'POST', origin = 'http://localhost:5173', headers: suppliedHeaders = {} } = {}) {
   databaseGuard(); // Check the selected database before every request that could write.
   const headers = {};
+  if (origin !== null) headers.Origin = origin;
+  Object.assign(headers, suppliedHeaders);
   const cookiesSent = [jar?.value, jar?.session].filter(Boolean);
   if (cookiesSent.length) headers.Cookie = cookiesSent.join('; ');
   if (route.startsWith('/_smoke/')) headers['X-Smoke-Key'] = fixtureKey;
@@ -102,7 +104,7 @@ async function request(route, { json, form, jar, method = 'POST' } = {}) {
   });
   const cookies = response.headers.getSetCookie();
   if (jar) for (const cookie of cookies) {
-    if (cookie.startsWith('connect.sid=')) jar.session = cookie.split(';')[0];
+    if (cookie.startsWith('connect.sid=')) jar.session = /Max-Age=0(?:;|$)/i.test(cookie) ? '' : cookie.split(';')[0];
     if (!cookie.startsWith('accessToken=')) continue;
     jar.value = /Max-Age=0(?:;|$)/i.test(cookie) ? '' : cookie.split(';')[0];
   }
@@ -212,6 +214,10 @@ async function main() {
   assert.ok(uri.password);
   assert.equal(uri.searchParams.has('dbName'), false);
   delete process.env.MONGO_URL;
+  process.env.NODE_ENV = 'test';
+  process.env.PUBLIC_ORIGIN = 'http://localhost:3001';
+  process.env.FRONTEND_ORIGIN = 'http://localhost:5173';
+  delete process.env.TRUST_PROXY;
   process.env.SECRET_TOKEN = crypto.randomBytes(32).toString('hex');
   mongoose.set('autoCreate', false);
   mongoose.set('autoIndex', false);
@@ -227,6 +233,7 @@ async function main() {
   const express = require('express');
   const cookieParser = require('cookie-parser');
   const session = require('express-session');
+  const security = require('../src/libs/security');
   Member = require('../src/schema/Member.model').default;
   const router = require('../src/router').default;
   const routerAdmin = require('../src/router-admin').default;
@@ -235,14 +242,12 @@ async function main() {
   installWriteGuards();
   baselineCount = await Member.countDocuments({});
   const app = express();
+  security.installRequestSecurity(app);
   app.use(express.json());
   app.use(express.urlencoded({ extended: true }));
   app.use(cookieParser());
   sessionStore = new session.MemoryStore();
-  app.use(session({
-    secret: crypto.randomBytes(32).toString('hex'), store: sessionStore,
-    resave: false, saveUninitialized: false, cookie: { maxAge: 6 * 3600 * 1000 },
-  }));
+  app.use(security.secureSession(sessionStore, crypto.randomBytes(32).toString('hex')));
   app.use((req, res, next) => { res.locals.member = req.session.member; next(); });
   app.set('view engine', 'ejs');
   app.set('views', path.resolve(__dirname, '../src/views'));
@@ -447,6 +452,7 @@ async function main() {
     assert.equal((await request('/member/detail', { method: 'GET', jar })).status, 401);
   });
   await authenticationCases({ normal, currentNick, jar, uri: config.MONGO_TEST });
+  await cookieAndCsrfCases({ normal, currentNick, jar });
   assert.equal(safetyBlocks, 0);
 }
 
@@ -583,6 +589,92 @@ async function authenticationCases({ normal, currentNick, jar, uri }) {
       assert.deepEqual(await imageFiles(), files);
     } finally { await connectTestDatabase(uri); }
     assert.deepEqual(snapshot(await document(normal._id)), before);
+  });
+}
+
+async function cookieAndCsrfCases({ normal, currentNick, jar }) {
+  await check('local_JWT_cookie_has_HttpOnly_SameSite_path_and_expiration', async () => {
+    const response = await request('/member/login', { jar, json: { memberNick: currentNick, memberPassword: password } });
+    assert.equal(response.status, 200);
+    const cookie = response.cookies.find(cookie => cookie.startsWith('accessToken='));
+    assert.equal(/HttpOnly/i.test(cookie) && /SameSite=Lax/i.test(cookie) && /Path=\//i.test(cookie) && /Max-Age=86400/i.test(cookie), true);
+    assert.equal(/; Secure(?:;|$)/i.test(cookie), false);
+  });
+  for (const [name, options] of [
+    ['missing_source', { origin: null }],
+    ['null_origin', { origin: 'null', headers: { Referer: 'http://localhost:5173/profile' } }],
+    ['untrusted_origin', { origin: 'https://evil.example' }],
+    ['suffix_origin', { origin: 'http://localhost:5173.evil.example' }],
+    ['cross_site_metadata', { headers: { 'Sec-Fetch-Site': 'cross-site' } }],
+    ['forwarded_host_spoof', { origin: 'https://evil.example', headers: { 'X-Forwarded-Host': 'localhost:3001' } }],
+  ]) {
+    await check(`CSRF_${name}_is_403_without_a_database_change`, async () => {
+      const before = snapshot(await document(normal._id));
+      const response = await request('/member/update', { jar, json: { memberDesc: 'Denied CSRF edit' }, ...options });
+      assert.equal(response.status, 403);
+      assert.deepEqual(response.body, { code: 403, message: 'You are not authenticated, Please login first!' });
+      assert.deepEqual(snapshot(await document(normal._id)), before);
+    });
+  }
+  for (const type of ['JSON','form','multipart']) {
+    await check(`CSRF_untrusted_${type}_with_valid_JWT_is_blocked_before_database_or_disk_write`, async () => {
+      const before = snapshot(await document(normal._id));
+      const files = await imageFiles();
+      let payload;
+      if (type === 'multipart') {
+        const form = new FormData();
+        form.append('memberDesc', 'Denied multipart');
+        form.append('memberImage', new Blob([png], { type: 'image/png' }), 'csrf-denied.png');
+        payload = { form };
+      } else if (type === 'form') payload = { form: new URLSearchParams({ memberDesc: 'Denied form' }) };
+      else payload = { json: { memberDesc: 'Denied JSON' } };
+      assert.equal((await request('/member/update', { ...payload, jar, origin: 'https://evil.example' })).status, 403);
+      assert.deepEqual(snapshot(await document(normal._id)), before);
+      assert.deepEqual(await imageFiles(), files);
+    });
+  }
+  await check('CSRF_trusted_Referer_fallback_preserves_legitimate_profile_update', async () => {
+    const response = await request('/member/update', {
+      jar, origin: null, headers: { Referer: 'http://localhost:5173/profile' }, json: { memberDesc: 'Allowed Referer edit' },
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await document(normal._id)).memberDesc, 'Allowed Referer edit');
+  });
+  await check('admin_login_and_multipart_forms_reject_untrusted_origin_before_authentication_or_upload', async () => {
+    const count = await Member.countDocuments({});
+    const files = await imageFiles();
+    assert.equal((await request('/admin/login', { origin: 'https://evil.example', form: new URLSearchParams({ memberNick: currentNick, memberPassword: password }) })).status, 403);
+    const form = new FormData();
+    form.append('productName', 'Denied upload');
+    form.append('productImages', new Blob([png], { type: 'image/png' }), 'csrf-product.png');
+    assert.equal((await request('/admin/product/create', { origin: 'https://evil.example', form })).status, 403);
+    assert.equal(await Member.countDocuments({}), count);
+    assert.deepEqual(await imageFiles(), files);
+  });
+  await check('GET_admin_logout_is_405_and_POST_logout_clears_only_its_temporary_session', async () => {
+    const adminJar = {};
+    await cachedAdminSession(normal._id, adminJar); // Cached metadata only; no ADMIN database account.
+    const sessionId = fixtureSessionId;
+    assert.equal((await request('/admin/logout', { method: 'GET', jar: adminJar, origin: null })).status, 405);
+    const getSession = () => new Promise((resolve, reject) => sessionStore.get(sessionId, (err, value) => err ? reject(err) : resolve(value)));
+    assert.ok((await getSession()).member);
+    assert.equal((await request('/admin/logout', { jar: adminJar, origin: 'https://evil.example' })).status, 403);
+    assert.ok((await getSession()).member);
+    const logout = await request('/admin/logout', { jar: adminJar });
+    assert.equal(logout.status, 302);
+    assert.equal(logout.location, '/admin/login');
+    assert.equal(adminJar.session, '');
+    assert.equal(await getSession(), undefined);
+    assert.equal(logout.cookies.some(cookie => cookie.startsWith('connect.sid=') && /Max-Age=0/i.test(cookie) && /SameSite=Lax/i.test(cookie) && /HttpOnly/i.test(cookie)), true);
+  });
+  await check('JWT_logout_clears_matching_cookie_but_copied_token_remains_valid_until_expiry_or_revocation', async () => {
+    const copied = jar.value;
+    const logout = await request('/member/logout', { jar });
+    assert.equal(logout.status, 200);
+    assert.equal(logout.cookies.some(cookie => cookie.startsWith('accessToken=') && /Max-Age=0/i.test(cookie) && /SameSite=Lax/i.test(cookie) && /HttpOnly/i.test(cookie) && /Path=\//i.test(cookie)), true);
+    assert.equal(jar.value, '');
+    assert.equal((await request('/member/detail', { method: 'GET', jar })).status, 401);
+    assert.equal((await request('/member/detail', { method: 'GET', jar: { value: copied } })).status, 200);
   });
 }
 

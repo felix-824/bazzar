@@ -890,3 +890,10 @@ textarea {
 
     font-size: 12px;
 }
+.sidebar-logout {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    font: inherit;
+    cursor: pointer;
+}

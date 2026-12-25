@@ -438,11 +438,16 @@ test('existing administrator login and session authorization still work with moc
   const admin = fixture({ memberType: 'ADMIN' });
   mockLogin(t, admin, await bcrypt.hash(PASSWORD, 4));
   let saved = false;
-  const req = { body: normalSignup, session: { save(callback) { saved = true; callback(); } } };
+  let regenerated = false;
+  const req = { body: normalSignup, session: {
+    regenerate(callback) { regenerated = true; callback(); },
+    save(callback) { saved = true; callback(); },
+  } };
   const res = response();
 
   await adminController.processLogin(req, res);
   assert.equal(saved, true);
+  assert.equal(regenerated, true);
   assert.equal(res.location, '/admin');
   assert.equal(req.session.member.memberType, 'ADMIN');
   assert.equal(Object.hasOwn(req.session.member, 'memberPassword'), false);
@@ -453,13 +458,23 @@ test('existing administrator login and session authorization still work with moc
 
 test('ordinary customers remain unable to log into the admin panel or pass its guard', async (t) => {
   mockLogin(t, fixture(), await bcrypt.hash(PASSWORD, 4));
-  const req = { body: normalSignup, session: { save() { assert.fail('Unexpected admin session'); } } };
+  let saves = 0;
+  let regenerations = 0;
+  const req = { body: normalSignup, session: {
+    regenerate(callback) { regenerations++; callback(); },
+    save(callback) { saves++; callback(); },
+    destroy(callback) { callback(); },
+  } };
   const res = response();
   await adminController.processLogin(req, res);
   assert.equal(res.location, '/admin/login');
   assert.equal(req.session.member, undefined);
+  assert.equal(saves, 0);
+  assert.equal(regenerations, 0);
   const guardRes = response();
-  await adminController.verifyAdminSession({ session: { member: fixture() } }, guardRes, () => assert.fail('Unexpected access'));
+  let nextCalls = 0;
+  await adminController.verifyAdminSession({ session: { member: fixture() } }, guardRes, () => { nextCalls++; });
+  assert.equal(nextCalls, 0);
   assert.equal(guardRes.location, '/admin/login');
 });
 
@@ -479,7 +494,9 @@ test('signup and profile routes retain upload middleware and profile authenticat
 
 test('profile authentication rejects missing credentials before upload or update', async () => {
   const res = response();
-  await memberController.verifyAuth({ cookies: {} }, res, () => assert.fail('Unexpected access'));
+  let nextCalls = 0;
+  await memberController.verifyAuth({ cookies: {} }, res, () => { nextCalls++; });
+  assert.equal(nextCalls, 0);
   assert.equal(res.statusCode, 401);
 });
 

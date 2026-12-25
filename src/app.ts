@@ -6,25 +6,23 @@ import { T } from "./libs/types/common";
 import cookieParser from "cookie-parser";
 import routerAdmin from "./router-admin";
 import path from "path";
-import cors from "cors";
+import { getSecurityConfig, installRequestSecurity, secureSession, validateSessionSecret } from './libs/security';
 
 
 
 const MongoDBStore = connectMongoDBSession(session);
+const security = getSecurityConfig();
+const app = express();
+installRequestSecurity(app, security);
+
+// Validate before constructing the database-backed store.
+validateSessionSecret(process.env.SESSION_SECRET, security);
 
 const store = new MongoDBStore({
     uri: String(process.env.MONGO_URL),
     collection: "session",
 });
 
-const app = express();
-
-app.use(
-    cors({
-        origin: "http://localhost:5173",
-        credentials: true,
-    })
-);
 
 
 
@@ -60,23 +58,7 @@ app.use(cookieParser());
 
 
 app.use(
-    session({
-        secret: String(
-            process.env.SESSION_SECRET
-        ),
-
-        cookie: {
-            // Admin session 6 soat yashaydi.
-            maxAge: 1000 * 3600 * 6,
-        },
-
-        resave: true,
-
-        saveUninitialized: false,
-
-        // Session MongoDBda saqlanadi.
-        store: store,
-    })
+    secureSession(store, process.env.SESSION_SECRET, security)
 );
 
 

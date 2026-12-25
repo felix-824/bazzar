@@ -10,7 +10,8 @@ mongoose
     console.log("MongoDb connection succeed");
     const PORT = process.env.PORT ?? 3001;
 
-    app.listen(PORT, () => {
+    const host = process.env.NODE_ENV === 'production' ? '127.0.0.1' : '0.0.0.0';
+    app.listen(Number(PORT), host, () => {
     console.log(`Bazzar server is running on port ${PORT}`);
   });
 })

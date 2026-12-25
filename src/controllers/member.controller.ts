@@ -4,7 +4,7 @@ import { ExtendedRequest, LoginInput, Member, MemberInput, MemberUpdateInput } f
 import MemberService from '../models/Member.service';
 import Errors, { HttpCode, Message } from '../libs/Errors';
 import AuthService from '../models/Auth.service';
-import { AUTH_TIMER } from '../libs/config';
+import { authCookieOptions, clearAuthCookie } from '../libs/security';
 import { MemberType } from '../libs/enums/member.enum';
 
 const memberService = new MemberService();
@@ -27,11 +27,7 @@ memberController.signup = async (req: Request, res: Response) => {
     const result: Member = await memberService.signup(input);
     const token = await authService.createToken(result);
 
-    res.cookie('accessToken', token, {
-      //"accessToken" → cookie nomi  //token → createToken() yaratgan JWT
-      maxAge: AUTH_TIMER * 3600 * 1000,
-      httpOnly: true,
-    });
+    res.cookie('accessToken', token, authCookieOptions());
 
     res.status(HttpCode.CREATED).json({
       member: result,
@@ -56,10 +52,7 @@ memberController.login = async (req: Request, res: Response) => {
 
     const token = await authService.createToken(result);
 
-    res.cookie('accessToken', token, {
-      maxAge: AUTH_TIMER * 3600 * 1000,
-      httpOnly: true,
-    });
+    res.cookie('accessToken', token, authCookieOptions());
     res.status(HttpCode.OK).json({ member: result });
   } catch (err) {
 
@@ -73,11 +66,7 @@ memberController.login = async (req: Request, res: Response) => {
 
 memberController.logout = async (req: Request, res: Response) => {
   try {
-    console.log('logout');
-    res.cookie('accessToken', null, {
-      maxAge: 0,
-      httpOnly: true,
-    });
+    clearAuthCookie(res);
     res.status(HttpCode.OK).json({
       logout: true,
     });

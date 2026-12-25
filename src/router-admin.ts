@@ -65,10 +65,14 @@ routerAdmin.post(
     adminController.processLogin
 );
 
-routerAdmin.get(
+routerAdmin.post(
     "/logout",
     adminController.logout
 );
+
+routerAdmin.get('/logout', (_req, res) => {
+    res.set('Allow', 'POST').sendStatus(405);
+});
 
 // Admin barcha productlarni EJS sahifada ko'radi.
 routerAdmin.get(

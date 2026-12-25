@@ -8,6 +8,7 @@ import ProductService from "../models/Product.service";
 import { ProductInput, ProductUpdateInput } from "../libs/types/product";
 import { ProductStatus } from "../libs/enums/product.enum";
 import OrderService from "../models/Order.service";
+import { clearSessionCookie } from '../libs/security';
 
 const memberService = new MemberService();
 const orderService = new OrderService();
@@ -115,19 +116,18 @@ adminController.processLogin = async (
             );
         }
 
-        // Admin ma'lumotini sessionga saqlaymiz.
+        await new Promise<void>((resolve, reject) => req.session.regenerate(err => err ? reject(err) : resolve()));
         const sessionInstance = req.session as T;
         sessionInstance.member = member;
 
-        req.session.save((err) => {
-            if (err) {
-                delete sessionInstance.member;
-                return res.redirect("/admin/login");
-            }
-            res.redirect("/admin");
-        });
+        await new Promise<void>((resolve, reject) => req.session.save(err => err ? reject(err) : resolve()));
+        res.redirect("/admin");
     } catch (err) {
-        if (req.session) delete (req.session as T).member;
+        if (req.session) {
+            delete (req.session as T).member;
+            await new Promise<void>(resolve => req.session.destroy(() => resolve())).catch(() => undefined);
+        }
+        clearSessionCookie(res);
 
         // Hozircha sodda qilamiz.
         // Keyinchalik login.ejs ichida error message ko'rsatamiz.
@@ -136,13 +136,18 @@ adminController.processLogin = async (
 };
 
 // 4. Admin sessionini o'chiradi.
-adminController.logout = (
+adminController.logout = async (
     req: Request,
     res: Response
 ) => {
-    req.session.destroy(() => {
+    try {
+        await new Promise<void>((resolve, reject) => req.session.destroy(err => err ? reject(err) : resolve()));
+        clearSessionCookie(res);
         res.redirect("/admin/login");
-    });
+    } catch {
+        clearSessionCookie(res);
+        res.status(Errors.standard.code).json(Errors.standard);
+    }
 };
 
 

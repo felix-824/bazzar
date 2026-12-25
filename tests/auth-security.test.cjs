@@ -35,6 +35,8 @@ const fixture = (changes = {}) => ({
 function response() {
   return {
     locals: {},
+    cookies: [],
+    cookie(...args) { this.cookies.push(args); return this; },
     status(code) { this.statusCode = code; return this; },
     json(body) { this.body = JSON.parse(JSON.stringify(body)); return this; },
     redirect(location) { this.location = location; return this; },
@@ -50,7 +52,23 @@ function currentMember(t, value, error) {
 const token = (claims = { _id: id }, options = {}) => jwt.sign(claims, secret, {
   algorithm: 'HS256', ...(typeof claims === 'object' ? { expiresIn: 3600 } : {}), ...options,
 });
-const denied = () => assert.fail('Authorization must fail closed');
+const unexpectedQuery = () => assert.fail('Unexpected database query');
+async function expectDenied(middleware, req, res) {
+  let nextCalls = 0;
+  await middleware(req, res, () => { nextCalls++; });
+  // This assertion is outside the middleware's try/catch.
+  assert.equal(nextCalls, 0, 'Unauthorized middleware continuation');
+}
+
+for (const result of ['error', 'redirect']) {
+  test(`negative assertion detects a bypass even when middleware catches errors and returns ${result}`, async () => {
+    const bypass = async (req, res, next) => {
+      try { next(); throw new Error('Swallowed error'); }
+      catch { result === 'error' ? res.status(500).json({ code: 500 }) : res.redirect('/admin/login'); }
+    };
+    await assert.rejects(expectDenied(bypass, {}, response()), { code: 'ERR_ASSERTION' });
+  });
+}
 
 test('new JWT contains identity and expiry only, even if the input contains sensitive fields', async () => {
   const signed = await new AuthService().createToken(fixture({ memberPassword: 'sensitive-test-hash', memberAddress: 'private-test-address' }));
@@ -87,9 +105,9 @@ for (const [name, credential] of [
   ['string payload', token('invalid-payload')],
 ]) {
   test(`${name} credentials return safe 401 before any database query`, async t => {
-    const query = t.mock.method(Member, 'findById', denied);
+    const query = t.mock.method(Member, 'findById', unexpectedQuery);
     const res = response();
-    await memberController.verifyAuth({ cookies: { accessToken: credential } }, res, denied);
+    await expectDenied(memberController.verifyAuth, { cookies: { accessToken: credential } }, res);
     assert.equal(res.statusCode, 401);
     assert.deepEqual(res.body, { code: 401, message: 'You are not authenticated, Please login first!' });
     assert.equal(query.mock.callCount(), 0);
@@ -118,16 +136,17 @@ for (const [name, value, status] of [
     currentMember(t, value);
     const req = { cookies: { accessToken: token() } };
     const res = response();
-    await memberController.verifyAuth(req, res, denied);
+    await expectDenied(memberController.verifyAuth, req, res);
     assert.equal(res.statusCode, status);
     assert.equal(req.member, undefined);
   });
 }
 
 test('database lookup failure returns generic 500 and never authorizes', async t => {
-  currentMember(t, undefined, new Error('Internal authentication database detail'));
+  const query = currentMember(t, undefined, new Error('Internal authentication database detail'));
   const res = response();
-  await memberController.verifyAuth({ cookies: { accessToken: token() } }, res, denied);
+  await expectDenied(memberController.verifyAuth, { cookies: { accessToken: token() } }, res);
+  assert.equal(query.mock.callCount(), 1);
   assert.deepEqual(res.body, { code: 500, Message: 'Something went wrong!' });
   assert.equal(res.statusCode, 500);
 });
@@ -140,7 +159,7 @@ for (const [name, value, status] of [
   test(`JWT admin guard rejects ${name} database account despite cached ADMIN role`, async t => {
     currentMember(t, value);
     const res = response();
-    await memberController.verifyAdmin({ member: fixture({ memberType: 'ADMIN' }) }, res, denied);
+    await expectDenied(memberController.verifyAdmin, { member: fixture({ memberType: 'ADMIN' }) }, res);
     assert.equal(res.statusCode, status);
   });
 }
@@ -165,7 +184,7 @@ for (const [name, value, error] of [
     const req = { session: { member: fixture({ memberType: 'ADMIN' }) } };
     const res = response();
     res.locals.member = req.session.member;
-    await adminController.verifyAdminSession(req, res, denied);
+    await expectDenied(adminController.verifyAdminSession, req, res);
     assert.equal(res.location, '/admin/login');
     assert.equal(req.session.member, undefined);
     assert.equal(res.locals.member, undefined);
@@ -174,9 +193,9 @@ for (const [name, value, error] of [
 
 for (const session of [undefined, {}, { member: {} }, { member: { _id: 'bad-id', memberType: 'ADMIN' } }]) {
   test('missing or invalid admin session identity redirects without a database query', async t => {
-    const query = t.mock.method(Member, 'findById', denied);
+    const query = t.mock.method(Member, 'findById', unexpectedQuery);
     const res = response();
-    await adminController.verifyAdminSession({ session }, res, denied);
+    await expectDenied(adminController.verifyAdminSession, { session }, res);
     assert.equal(res.location, '/admin/login');
     assert.equal(query.mock.callCount(), 0);
   });
@@ -204,14 +223,14 @@ test('administrator demotion takes effect on the next request with the same sess
   assert.equal(next, 1);
   current = fixture({ memberType: 'USER' });
   const res = response();
-  await adminController.verifyAdminSession(req, res, denied);
+  await expectDenied(adminController.verifyAdminSession, req, res);
   assert.equal(res.location, '/admin/login');
   assert.equal(req.session.member, undefined);
 });
 
 for (const body of [{}, { memberNick: { $ne: null }, memberPassword: 'test' }, { memberNick: 'test', memberPassword: ['test'] }]) {
   test('login rejects malformed credentials without querying the database', async t => {
-    const query = t.mock.method(Member, 'findOne', denied);
+    const query = t.mock.method(Member, 'findOne', unexpectedQuery);
     await assert.rejects(new MemberService().login(body), { code: 401 });
     assert.equal(query.mock.callCount(), 0);
   });
@@ -226,16 +245,22 @@ test('login rechecks status after bcrypt comparison before issuing credentials',
 
 test('admin login fails closed when session persistence fails', async t => {
   t.mock.method(MemberService.prototype, 'login', async () => fixture({ memberType: 'ADMIN' }));
-  const req = { body: {}, session: { save(callback) { callback(new Error('Store unavailable')); } } };
+  let saves = 0;
+  const req = { body: {}, session: {
+    regenerate(callback) { callback(); },
+    save(callback) { saves++; callback(new Error('Store unavailable')); },
+    destroy(callback) { callback(); },
+  } };
   const res = response();
   await adminController.processLogin(req, res);
   assert.equal(res.location, '/admin/login');
   assert.equal(req.session.member, undefined);
+  assert.equal(saves, 1);
 });
 
 test('failed admin login clears previously cached member data', async t => {
   t.mock.method(MemberService.prototype, 'login', async () => { throw new Error('Internal login failure'); });
-  const req = { body: {}, session: { member: fixture({ memberType: 'ADMIN' }) } };
+  const req = { body: {}, session: { member: fixture({ memberType: 'ADMIN' }), destroy(callback) { callback(); } } };
   const res = response();
   await adminController.processLogin(req, res);
   assert.equal(res.location, '/admin/login');
