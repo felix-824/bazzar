@@ -12,13 +12,12 @@ class AuthService {
 
     public async createToken(payload: Member) {
         return new Promise((resolve, reject) => {
-            const duration = `${AUTH_TIMER}h`;  //24soat
-
             jwt.sign(   //sign= tokenYaratuvchiFunksiya,
-                payload,          // member ma'lumotlari
+                { _id: String(payload._id) },
                 this.secretToken, // tokenni imzolaydigan maxfiy kalit
                 {
-                    expiresIn: duration, // 24 soat
+                    algorithm: 'HS256',
+                    expiresIn: AUTH_TIMER * 3600,
                 },
                 (err, token) => {   //callback=token yaratildimi yoki error bo'ldimi?
                     if(err)
@@ -34,13 +33,20 @@ class AuthService {
         });
     }
 
-    public async checkAuth(token: string): Promise<Member> {
-       const result = (await jwt.verify(
-        token,
-         this.secretToken
-       )) as Member;
-
-       return result;
+    public async checkAuth(token: string): Promise<Pick<Member, '_id'>> {
+       try {
+         if (typeof token !== 'string' || !token || !this.secretToken) {
+           throw new Error();
+         }
+         const result = jwt.verify(token, this.secretToken, { algorithms: ['HS256'] });
+         if (typeof result !== 'object' || typeof result.exp !== 'number' || typeof result._id !== 'string' ||
+             !/^[a-f\d]{24}$/i.test(result._id)) {
+           throw new Error();
+         }
+         return { _id: result._id };
+       } catch {
+         throw new Errors(HttpCode.UNAUTHORIZED, Message.NOT_AUTHENTICATED);
+       }
     }
 }
 

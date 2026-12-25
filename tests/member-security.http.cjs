@@ -8,6 +8,7 @@ const crypto = require('node:crypto');
 const dotenv = require('dotenv');
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
 
 // Application logs can contain documents or driver errors. Emit only controlled summaries.
 for (const method of ['log', 'error', 'warn', 'debug', 'info']) console[method] = () => {};
@@ -35,6 +36,9 @@ let writeCount = 0;
 let safetyBlocks = 0;
 let orphanUploadsObserved = 0;
 let cleanup;
+let sessionStore;
+let fixtureSessionId;
+const fixtureKey = crypto.randomBytes(32).toString('hex');
 
 function databaseGuard() {
   assert.equal(authVerified, true);
@@ -88,7 +92,9 @@ async function check(name, action) {
 async function request(route, { json, form, jar, method = 'POST' } = {}) {
   databaseGuard(); // Check the selected database before every request that could write.
   const headers = {};
-  if (jar?.value) headers.Cookie = jar.value;
+  const cookiesSent = [jar?.value, jar?.session].filter(Boolean);
+  if (cookiesSent.length) headers.Cookie = cookiesSent.join('; ');
+  if (route.startsWith('/_smoke/')) headers['X-Smoke-Key'] = fixtureKey;
   if (json !== undefined) headers['Content-Type'] = 'application/json';
   const response = await fetch(`${base}${route}`, {
     method, headers, body: json !== undefined ? JSON.stringify(json) : form,
@@ -96,12 +102,51 @@ async function request(route, { json, form, jar, method = 'POST' } = {}) {
   });
   const cookies = response.headers.getSetCookie();
   if (jar) for (const cookie of cookies) {
+    if (cookie.startsWith('connect.sid=')) jar.session = cookie.split(';')[0];
     if (!cookie.startsWith('accessToken=')) continue;
     jar.value = /Max-Age=0(?:;|$)/i.test(cookie) ? '' : cookie.split(';')[0];
   }
   const text = await response.text();
   const body = text && response.headers.get('content-type')?.includes('application/json') ? JSON.parse(text) : undefined;
-  return { status: response.status, body, cookies };
+  return { status: response.status, body, cookies, location: response.headers.get('location') };
+}
+
+async function connectTestDatabase(uri) {
+  authVerified = false;
+  await mongoose.connect(uri, {
+    autoCreate: false, autoIndex: false, serverSelectionTimeoutMS:15000, connectTimeoutMS:10000,
+  });
+  assert.equal(mongoose.connection.name, DATABASE);
+  assert.equal(mongoose.connection.db.databaseName, DATABASE);
+  const auth = (await mongoose.connection.db.command({ connectionStatus: 1 })).authInfo;
+  assert.equal(auth.authenticatedUsers.some(user => user.user === USER), true);
+  assert.ok(auth.authenticatedUserRoles.length);
+  assert.equal(auth.authenticatedUserRoles.every(role => role.db === DATABASE && role.role === 'readWrite'), true);
+  authVerified = true;
+  databaseGuard();
+}
+
+async function setTestStatus(id, status) {
+  databaseGuard();
+  assert.equal(owned.has(String(id)), true);
+  assert.equal(['ACTIVE','BLOCK','DELETE'].includes(status), true);
+  // Trusted test setup changes only this run's account status, never a database role.
+  const result = await Member.collection.updateOne(
+    { _id: id, memberPhone: owned.get(String(id)) }, { $set: { memberStatus: status } },
+  );
+  writeCount++;
+  assert.equal(result.matchedCount, 1);
+  assert.equal((await document(id)).memberStatus, status);
+}
+
+async function cachedAdminSession(id, jar) {
+  assert.equal((await request('/_smoke/admin-session', { jar, json: { id: String(id) } })).status, 204);
+  assert.ok(jar.session);
+}
+
+async function verifySessionCleared() {
+  const value = await new Promise((resolve, reject) => sessionStore.get(fixtureSessionId, (err, value) => err ? reject(err) : resolve(value)));
+  assert.equal(value?.member, undefined);
 }
 
 const snapshot = (value) => JSON.parse(JSON.stringify(value));
@@ -171,19 +216,9 @@ async function main() {
   mongoose.set('autoCreate', false);
   mongoose.set('autoIndex', false);
   mongoose.set('debug', false);
+  mongoose.set('bufferCommands', false);
   stage = 'database_connection';
-  await mongoose.connect(config.MONGO_TEST, {
-    autoCreate: false, autoIndex: false, serverSelectionTimeoutMS:15000, connectTimeoutMS:10000,
-  });
-  assert.equal(mongoose.connection.name, DATABASE);
-  assert.equal(mongoose.connection.db.databaseName, DATABASE);
-  stage = 'database_permissions';
-  const auth = (await mongoose.connection.db.command({ connectionStatus: 1 })).authInfo;
-  assert.equal(auth.authenticatedUsers.some(user => user.user === USER), true);
-  assert.ok(auth.authenticatedUserRoles.length);
-  assert.equal(auth.authenticatedUserRoles.every(role => role.db === DATABASE && role.role === 'readWrite'), true);
-  authVerified = true;
-  databaseGuard();
+  await connectTestDatabase(config.MONGO_TEST);
   emit({ isolation: 'PASS', database: DATABASE, restricted_readWrite: true, credentials_source: '.env.test', production_env_loaded: false });
 
   tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'bazzar-http-smoke-'));
@@ -191,15 +226,38 @@ async function main() {
   process.chdir(tempRoot); // Real diskStorage's relative destination now points only into this run's directory.
   const express = require('express');
   const cookieParser = require('cookie-parser');
+  const session = require('express-session');
   Member = require('../src/schema/Member.model').default;
   const router = require('../src/router').default;
+  const routerAdmin = require('../src/router-admin').default;
+  const adminController = require('../src/controllers/admin.controller').default;
+  const memberController = require('../src/controllers/member.controller').default;
   installWriteGuards();
   baselineCount = await Member.countDocuments({});
   const app = express();
   app.use(express.json());
   app.use(express.urlencoded({ extended: true }));
   app.use(cookieParser());
+  sessionStore = new session.MemoryStore();
+  app.use(session({
+    secret: crypto.randomBytes(32).toString('hex'), store: sessionStore,
+    resave: false, saveUninitialized: false, cookie: { maxAge: 6 * 3600 * 1000 },
+  }));
+  app.use((req, res, next) => { res.locals.member = req.session.member; next(); });
+  app.set('view engine', 'ejs');
+  app.set('views', path.resolve(__dirname, '../src/views'));
+  // Loopback-only test fixtures. These endpoints are never mounted in the application.
+  app.use('/_smoke', (req, res, next) => req.get('X-Smoke-Key') === fixtureKey ? next() : res.sendStatus(404));
+  app.post('/_smoke/admin-session', (req, res) => {
+    if (!owned.has(req.body.id)) return res.sendStatus(400);
+    req.session.member = { _id: req.body.id, memberType: 'ADMIN', memberStatus: 'ACTIVE', memberNick: 'stale-admin-cache' };
+    fixtureSessionId = req.sessionID;
+    req.session.save(err => err ? res.sendStatus(500) : res.sendStatus(204));
+  });
+  app.get('/_smoke/admin-authorized', adminController.verifyAdminSession, (req, res) => res.json({ authorized: true }));
+  app.get('/_smoke/customer-authorized', memberController.verifyAuth, (req, res) => res.json(req.member));
   app.use('/uploads', express.static(path.join(tempRoot, 'uploads')));
+  app.use('/admin', routerAdmin);
   app.use('/', router);
   app.use((error, req, res, next) => res.status(400).json({ message: 'Smoke request rejected' }));
   server = await new Promise((resolve, reject) => {
@@ -388,7 +446,144 @@ async function main() {
     assert.equal(jar.value, '');
     assert.equal((await request('/member/detail', { method: 'GET', jar })).status, 401);
   });
+  await authenticationCases({ normal, currentNick, jar, uri: config.MONGO_TEST });
   assert.equal(safetyBlocks, 0);
+}
+
+async function authenticationCases({ normal, currentNick, jar, uri }) {
+  await check('new_login_jwt_has_identity_and_expiry_without_profile_or_authorization_claims', async () => {
+    assert.equal((await request('/member/login', { jar, json: { memberNick: currentNick, memberPassword: password } })).status, 200);
+    const claims = jwt.decode(decodeURIComponent(jar.value.slice('accessToken='.length)));
+    assert.deepEqual(Object.keys(claims).sort(), ['_id','exp','iat']);
+    assert.equal(claims._id, String(normal._id));
+  });
+  const legacy = jwt.sign({ _id: String(normal._id), memberType: 'ADMIN', memberStatus: 'ACTIVE', memberPoints: 999 }, process.env.SECRET_TOKEN, { expiresIn: 3600 });
+  await check('legacy_jwt_uses_current_database_role_profile_and_password_projection', async () => {
+    const response = await request('/_smoke/customer-authorized', { method: 'GET', jar: { value: `accessToken=${legacy}` } });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.memberType, 'USER');
+    assert.equal(response.body.memberPoints, 0);
+    assert.equal(response.body.memberNick, currentNick);
+    assert.equal(Object.hasOwn(response.body, 'memberPassword'), false);
+  });
+  for (const [label, value] of [
+    ['missing', ''], ['malformed', 'accessToken=invalid-token'],
+    ['expired', `accessToken=${jwt.sign({ _id: String(normal._id) }, process.env.SECRET_TOKEN, { expiresIn: -1 })}`],
+    ['wrong_signature', `accessToken=${jwt.sign({ _id: String(normal._id) }, crypto.randomBytes(32).toString('hex'), { expiresIn: 3600 })}`],
+    ['missing_account', `accessToken=${jwt.sign({ _id: String(new mongoose.Types.ObjectId()) }, process.env.SECRET_TOKEN, { expiresIn: 3600 })}`],
+  ]) {
+    await check(`http_${label}_credentials_are_safe_401`, async () => {
+      const before = snapshot(await document(normal._id));
+      const response = await request('/member/detail', { method: 'GET', jar: { value } });
+      assert.equal(response.status, 401);
+      assert.deepEqual(response.body, { code: 401, message: 'You are not authenticated, Please login first!' });
+      assert.deepEqual(snapshot(await document(normal._id)), before);
+    });
+  }
+  await check('previously_issued_jwt_is_denied_on_every_protected_customer_route_after_block', async () => {
+    await setTestStatus(normal._id, 'BLOCK');
+    try {
+      const before = snapshot(await document(normal._id));
+      const files = await imageFiles();
+      for (const [route, method] of [
+        ['/member/detail','GET'], ['/member/update','POST'], ['/member/logout','POST'],
+        ['/order/all','GET'], ['/order/create','POST'], [`/order/cancel/${injectedId}`,'POST'],
+      ]) {
+        const response = await request(route, { method, jar, ...(method === 'POST' ? { json: { memberDesc: 'Denied edit', orderItems: [] } } : {}) });
+        assert.equal(response.status, 403);
+        assert.deepEqual(response.body, { code: 403, message: 'You have been blocked, contact the restaurant!' });
+      }
+      assert.equal((await request('/member/login', { json: { memberNick: currentNick, memberPassword: password } })).status, 403);
+      assert.deepEqual(snapshot(await document(normal._id)), before);
+      assert.deepEqual(await imageFiles(), files);
+    } finally { await setTestStatus(normal._id, 'ACTIVE'); }
+  });
+  await check('previously_issued_jwt_is_denied_after_soft_delete_and_login_stays_rejected', async () => {
+    await setTestStatus(normal._id, 'DELETE');
+    try {
+      assert.equal((await request('/member/detail', { method: 'GET', jar })).status, 401);
+      assert.equal((await request('/member/update', { jar, json: { memberDesc: 'Denied' } })).status, 401);
+      assert.equal((await request('/member/login', { json: { memberNick: currentNick, memberPassword: password } })).status, 404);
+      assert.equal((await document(normal._id)).memberStatus, 'DELETE');
+    } finally { await setTestStatus(normal._id, 'ACTIVE'); }
+  });
+  await check('restored_active_customer_can_continue_using_an_unexpired_token', async () => {
+    assert.equal((await request('/member/detail', { method: 'GET', jar })).status, 200);
+  });
+  await check('ordinary_customer_cannot_create_an_admin_session_via_admin_login', async () => {
+    const response = await request('/admin/login', { json: { memberNick: currentNick, memberPassword: password }, jar: {} });
+    assert.equal(response.status, 302);
+    assert.equal(response.location, '/admin/login');
+  });
+  await check('cached_admin_role_cannot_authorize_current_database_USER_on_admin_routes', async () => {
+    const adminJar = {};
+    const before = snapshot(await document(normal._id));
+    const files = await imageFiles();
+    for (const [route, method] of [
+      ['/_smoke/admin-authorized','GET'], ['/admin/','GET'], ['/admin/product/all','GET'], ['/admin/order/all','GET'],
+      ['/admin/product/create','POST'], [`/admin/product/update/${injectedId}`,'POST'],
+      [`/admin/product/delete/${injectedId}`,'POST'], [`/admin/order/update/${injectedId}`,'POST'],
+    ]) {
+      await cachedAdminSession(normal._id, adminJar);
+      const response = await request(route, { method, jar: adminJar, ...(method === 'POST' ? { json: { orderStatus: 'PROCESS' } } : {}) });
+      assert.equal(response.status, 302);
+      assert.equal(response.location, '/admin/login');
+      await verifySessionCleared();
+    }
+    assert.deepEqual(snapshot(await document(normal._id)), before);
+    assert.deepEqual(await imageFiles(), files);
+  });
+  for (const status of ['BLOCK','DELETE']) {
+    await check(`cached_admin_session_is_cleared_for_current_${status}_account`, async () => {
+      const adminJar = {};
+      await cachedAdminSession(normal._id, adminJar);
+      await setTestStatus(normal._id, status);
+      try {
+        const response = await request('/_smoke/admin-authorized', { method: 'GET', jar: adminJar });
+        assert.equal(response.status, 302);
+        assert.equal(response.location, '/admin/login');
+        await verifySessionCleared();
+      } finally { await setTestStatus(normal._id, 'ACTIVE'); }
+    });
+  }
+  for (const state of ['missing','invalid_cookie','expired','destroyed']) {
+    await check(`http_${state}_admin_session_is_rejected`, async () => {
+      const adminJar = {};
+      if (state !== 'missing') await cachedAdminSession(normal._id, adminJar);
+      if (state === 'invalid_cookie') adminJar.session = 'connect.sid=invalid';
+      if (state === 'destroyed') await new Promise((resolve, reject) => sessionStore.destroy(fixtureSessionId, err => err ? reject(err) : resolve()));
+      if (state === 'expired') {
+        const session = await new Promise((resolve, reject) => sessionStore.get(fixtureSessionId, (err, value) => err ? reject(err) : resolve(value)));
+        session.cookie.expires = new Date(Date.now() - 1000);
+        await new Promise((resolve, reject) => sessionStore.set(fixtureSessionId, session, err => err ? reject(err) : resolve()));
+      }
+      const response = await request('/_smoke/admin-authorized', { method: 'GET', jar: adminJar });
+      assert.equal(response.status, 302);
+      assert.equal(response.location, '/admin/login');
+    });
+  }
+  await check('real_database_disconnect_fails_closed_for_customer_and_admin_requests', async () => {
+    const adminJar = {};
+    await cachedAdminSession(normal._id, adminJar);
+    const before = snapshot(await document(normal._id));
+    const files = await imageFiles();
+    authVerified = false;
+    await mongoose.disconnect();
+    try {
+      // Intentionally bypass the harness pre-request guard: test read-only authorization failure with no connection.
+      const customer = await fetch(`${base}/member/detail`, { headers: { Cookie: jar.value }, signal: AbortSignal.timeout(10000) });
+      assert.equal(customer.status, 500);
+      assert.deepEqual(await customer.json(), { code: 500, Message: 'Something went wrong!' });
+      const admin = await fetch(`${base}/_smoke/admin-authorized`, {
+        headers: { Cookie: adminJar.session, 'X-Smoke-Key': fixtureKey }, redirect: 'manual', signal: AbortSignal.timeout(10000),
+      });
+      assert.equal(admin.status, 302);
+      assert.equal(admin.headers.get('location'), '/admin/login');
+      await verifySessionCleared();
+      assert.deepEqual(await imageFiles(), files);
+    } finally { await connectTestDatabase(uri); }
+    assert.deepEqual(snapshot(await document(normal._id)), before);
+  });
 }
 
 async function clean() {
@@ -396,6 +591,13 @@ async function clean() {
   if (server) {
     server.closeIdleConnections();
     await new Promise(resolve => server.close(resolve));
+  }
+  if (sessionStore) {
+    const sessions = await new Promise((resolve, reject) => sessionStore.all((err, values) => err ? reject(err) : resolve(values)));
+    result.temporary_sessions_deleted = Object.keys(sessions).length;
+    await new Promise((resolve, reject) => sessionStore.clear(err => err ? reject(err) : resolve()));
+    result.temporary_sessions_remaining = await new Promise((resolve, reject) => sessionStore.length((err, length) => err ? reject(err) : resolve(length)));
+    assert.equal(result.temporary_sessions_remaining, 0);
   }
   if (Member && owned.size) {
     databaseGuard();

@@ -83,6 +83,10 @@ class MemberService {
   }
 
   public async login(input: LoginInput): Promise<Member> {
+     if (!input || typeof input.memberNick !== 'string' || !input.memberNick ||
+         typeof input.memberPassword !== 'string' || !input.memberPassword) {
+       throw new Errors(HttpCode.UNAUTHORIZED, Message.NOT_AUTHENTICATED);
+     }
 
      const member = await this.memberModel.findOne({
       //filter=Kimni qidirish kerakligini bildiradi;
@@ -110,6 +114,10 @@ class MemberService {
        );
      }
 
+     if (member.memberStatus !== MemberStatus.ACTIVE) {
+       throw new Errors(HttpCode.UNAUTHORIZED, Message.NOT_AUTHENTICATED);
+     }
+
      const isMatch = await bcrypt.compare(
       input.memberPassword,   
       member.memberPassword,
@@ -118,14 +126,22 @@ class MemberService {
      if(!isMatch){
       throw new Errors( HttpCode.UNAUTHORIZED, Message.WRONG_PASSWORD);
      }
-     const result = await this.memberModel
-       .findById(member._id, { memberPassword:0}).lean().exec();
+     return this.getActiveMember(String(member._id));
+  }
 
-       if(!result) {throw new Errors(HttpCode.NOT_FOUND, Message.NO_MEMBER_NICK
-        );
-       }
-
-       return result;
+  public async getActiveMember(memberId: string): Promise<Member> {
+    if (typeof memberId !== 'string' || !/^[a-f\d]{24}$/i.test(memberId)) {
+      throw new Errors(HttpCode.UNAUTHORIZED, Message.NOT_AUTHENTICATED);
+    }
+    const result = await this.memberModel
+      .findById(memberId, { memberPassword: 0 }).lean().exec();
+    if (result?.memberStatus === MemberStatus.BLOCK) {
+      throw new Errors(HttpCode.FORBIDDEN, Message.BLOCKED_USER);
+    }
+    if (!result || result.memberStatus !== MemberStatus.ACTIVE) {
+      throw new Errors(HttpCode.UNAUTHORIZED, Message.NOT_AUTHENTICATED);
+    }
+    return result;
   }
 
   public async getMemberDetail(member: Member): Promise<Member> {

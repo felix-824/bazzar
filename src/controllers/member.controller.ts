@@ -142,17 +142,14 @@ memberController.updateMember = async (req: ExtendedRequest, res: Response) => {
   //verifyAuth   → "Bu requestni KIM yubordi?"
 memberController.verifyAuth = async (req: ExtendedRequest, res: Response, next: NextFunction) => {
   try {
-    const token = req.cookies['accessToken'];
+    const token = req.cookies?.['accessToken'];
     if (!token) {
       throw new Errors(HttpCode.UNAUTHORIZED, Message.NOT_AUTHENTICATED);
     }
-    const result = await authService.checkAuth(token);
-    
-    req.member = result;  //Autentifikatsiyadan o‘tgan memberni request obyektiga biriktir.
+    const identity = await authService.checkAuth(token);
+    req.member = await memberService.getActiveMember(identity._id);
     next();
   } catch (err) {
-    console.log('Error, verifyAuth:', err);
-
     if (err instanceof Errors) {
       res.status(err.code).json(err);
     } else {
@@ -161,14 +158,15 @@ memberController.verifyAuth = async (req: ExtendedRequest, res: Response, next: 
   }
 }
 
- memberController.verifyAdmin =(req: ExtendedRequest, res: Response, next: NextFunction) =>{
+ memberController.verifyAdmin = async (req: ExtendedRequest, res: Response, next: NextFunction) =>{
     try{
-      const member: Member = req.member;
+      const member = await memberService.getActiveMember(req.member?._id);
       
       if(member.memberType !== MemberType.ADMIN) {
         throw new Errors(HttpCode.FORBIDDEN, Message.NOT_AUTHENTICATED);
       }
 
+       req.member = member;
        next();
     }catch(err) {
       if (err instanceof Errors) {

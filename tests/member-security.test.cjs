@@ -78,6 +78,7 @@ function fixture(overrides = {}) {
 
 function response() {
   return {
+    locals: {},
     cookies: [],
     cookie(...args) { this.cookies.push(args); return this; },
     status(code) { this.statusCode = code; return this; },
@@ -446,7 +447,7 @@ test('existing administrator login and session authorization still work with moc
   assert.equal(req.session.member.memberType, 'ADMIN');
   assert.equal(Object.hasOwn(req.session.member, 'memberPassword'), false);
   let authorized = false;
-  adminController.verifyAdminSession(req, response(), () => { authorized = true; });
+  await adminController.verifyAdminSession(req, response(), () => { authorized = true; });
   assert.equal(authorized, true);
 });
 
@@ -458,7 +459,7 @@ test('ordinary customers remain unable to log into the admin panel or pass its g
   assert.equal(res.location, '/admin/login');
   assert.equal(req.session.member, undefined);
   const guardRes = response();
-  adminController.verifyAdminSession({ session: { member: fixture() } }, guardRes, () => assert.fail('Unexpected access'));
+  await adminController.verifyAdminSession({ session: { member: fixture() } }, guardRes, () => assert.fail('Unexpected access'));
   assert.equal(guardRes.location, '/admin/login');
 });
 
@@ -483,6 +484,11 @@ test('profile authentication rejects missing credentials before upload or update
 });
 
 test('administrator product and order mutations retain guards and service delegation', async (t) => {
+  t.mock.method(MemberModel, 'findById', (id, projection) => {
+    assert.equal(String(id), MEMBER_ID);
+    assert.deepEqual(projection, { memberPassword: 0 });
+    return { lean: () => ({ exec: async () => fixture({ memberType: 'ADMIN' }) }) };
+  });
   const create = t.mock.method(ProductService.prototype, 'createProduct', async () => ({}));
   const update = t.mock.method(ProductService.prototype, 'updateProduct', async () => ({}));
   const order = t.mock.method(OrderService.prototype, 'updateOrderByAdmin', async () => ({}));
@@ -499,7 +505,7 @@ test('administrator product and order mutations retain guards and service delega
     assert.equal(route.stack[0].handle, adminController.verifyAdminSession);
     const req = { ...input, session: { member: fixture({ memberType: 'ADMIN' }) } };
     let authorized = false;
-    route.stack[0].handle(req, response(), () => { authorized = true; });
+    await route.stack[0].handle(req, response(), () => { authorized = true; });
     assert.equal(authorized, true);
     const res = response();
     await route.stack.at(-1).handle(req, res);

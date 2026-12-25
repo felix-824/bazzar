@@ -119,11 +119,15 @@ adminController.processLogin = async (
         const sessionInstance = req.session as T;
         sessionInstance.member = member;
 
-        req.session.save(() => {
+        req.session.save((err) => {
+            if (err) {
+                delete sessionInstance.member;
+                return res.redirect("/admin/login");
+            }
             res.redirect("/admin");
         });
     } catch (err) {
-        console.log("Error, processLogin:", err);
+        if (req.session) delete (req.session as T).member;
 
         // Hozircha sodda qilamiz.
         // Keyinchalik login.ejs ichida error message ko'rsatamiz.
@@ -142,22 +146,27 @@ adminController.logout = (
 };
 
 
-adminController.verifyAdminSession = (
+adminController.verifyAdminSession = async (
     req: Request,
     res: Response,
     next: NextFunction
 ) => {
     const sessionInstance = req.session as T;
-    const member = sessionInstance.member as Member;
-
-    if (
-        member &&
-        member.memberType === MemberType.ADMIN
-    ) {
+    try {
+        const member = await memberService.getActiveMember(
+            String(sessionInstance?.member?._id ?? "")
+        );
+        if (member.memberType !== MemberType.ADMIN) {
+            throw new Errors(HttpCode.FORBIDDEN, Message.NOT_AUTHENTICATED);
+        }
+        sessionInstance.member = member;
+        res.locals.member = member;
         return next();
+    } catch {
+        if (sessionInstance) delete sessionInstance.member;
+        res.locals.member = undefined;
+        return res.redirect("/admin/login");
     }
-
-    return res.redirect("/admin/login");
 };
 
 
