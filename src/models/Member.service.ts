@@ -1,10 +1,37 @@
 import MemberModel from '../schema/Member.model';
 import { Member, MemberInput, LoginInput, MemberUpdateInput } from '../libs/types/member';
-import { MemberStatus } from "../libs/enums/member.enum";
+import { MemberStatus, MemberType } from "../libs/enums/member.enum";
 import Errors, { HttpCode, Message } from '../libs/Errors';
 import bcrypt from 'bcryptjs';
 import { shapeIntoMongooseObjectId } from '../libs/config';
-import { exec } from 'child_process';
+import { Error as MongooseError } from 'mongoose';
+
+const PROFILE_FIELDS = [
+  'memberNick',
+  'memberPhone',
+  'memberImage',
+  'memberAddress',
+  'memberDesc',
+] as const;
+
+// Runtime allowlist: TypeScript types do not remove fields from HTTP input.
+function pickProfileFields(input: MemberUpdateInput, errorMessage: Message): MemberUpdateInput {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Errors(HttpCode.BAD_REQUEST, errorMessage);
+  }
+
+  const profile: MemberUpdateInput = {};
+  for (const field of PROFILE_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(input, field) && input[field] !== undefined) {
+      const value = input[field];
+      if (typeof value !== 'string') {
+        throw new Errors(HttpCode.BAD_REQUEST, errorMessage);
+      }
+      profile[field] = value;
+    }
+  }
+  return profile;
+}
 
 class MemberService {
   private readonly memberModel;
@@ -14,16 +41,31 @@ class MemberService {
   }
 
   public async signup(input: MemberInput): Promise<Member> {
+    const profile = pickProfileFields(input, Message.CREATE_FAILED);
+    if (!profile.memberNick || !profile.memberPhone ||
+        typeof input.memberPassword !== 'string' || !input.memberPassword) {
+      throw new Errors(HttpCode.BAD_REQUEST, Message.CREATE_FAILED);
+    }
+
     const salt = await bcrypt.genSalt();
-    input.memberPassword = await bcrypt.hash(input.memberPassword, salt);
+    const memberPassword = await bcrypt.hash(input.memberPassword, salt);
 
     try {
-      const result = await this.memberModel.create(input);
+      const result = await this.memberModel.create({
+        ...profile,
+        memberPassword,
+        memberType: MemberType.USER,
+        memberStatus: MemberStatus.ACTIVE,
+        memberPoints: 0,
+      });
       const member = result.toObject() as Member;
 
       delete member.memberPassword;
       return member;
     } catch (err: any) {
+      if (err instanceof MongooseError.ValidationError) {
+        throw new Errors(HttpCode.BAD_REQUEST, Message.CREATE_FAILED);
+      }
       console.error('Error, model:signup', err);
      
       if(err.code === 11000) {
@@ -108,14 +150,25 @@ class MemberService {
 
    }
   public async updateMember(member: Member, input: MemberUpdateInput): Promise<Member> {
+    const profile = pickProfileFields(input, Message.UPDATE_FAILED);
+    if (Object.keys(profile).length === 0) {
+      throw new Errors(HttpCode.BAD_REQUEST, Message.UPDATE_FAILED);
+    }
+
     const memberId = shapeIntoMongooseObjectId(member._id);
     const result = await this.memberModel.findOneAndUpdate(
       {_id: memberId},
-      input,
-    { returnDocument: "after"},
+      { $set: profile },
+    { returnDocument: "after", runValidators: true },
     )
     .select("-memberPassword")
-    .exec();
+    .exec()
+    .catch((err: unknown) => {
+      if (err instanceof MongooseError.ValidationError) {
+        throw new Errors(HttpCode.BAD_REQUEST, Message.UPDATE_FAILED);
+      }
+      throw err;
+    });
      if(!result) {
     throw new Errors(
       HttpCode.NOT_FOUND,

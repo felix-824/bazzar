@@ -17,8 +17,6 @@ export interface Member {
 }
 
 export interface MemberInput {
-    memberType?: MemberType;
-    memberStatus?: MemberStatus;
     memberNick: string;
     memberPhone: string;
     memberPassword: string;
@@ -35,7 +33,6 @@ export interface LoginInput {
 export interface MemberUpdateInput {
     memberNick?: string;
     memberPhone?: string;
-    memberPassword?: string;
     memberImage?: string;
     memberAddress?: string;
     memberDesc?: string;

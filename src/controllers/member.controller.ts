@@ -14,10 +14,16 @@ const memberController: T = {};
 memberController.signup = async (req: Request, res: Response) => {
   try {
 
-    const input: MemberInput = req.body;
+    const input: MemberInput = {
+      memberNick: req.body.memberNick,
+      memberPhone: req.body.memberPhone,
+      memberPassword: req.body.memberPassword,
+      memberAddress: req.body.memberAddress,
+      memberDesc: req.body.memberDesc,
+    };
     if (req.file) {
-  input.memberImage = req.file.path.replace(/\\/g, "/");
-}
+      input.memberImage = req.file.path.replace(/\\/g, "/");
+    }
     const result: Member = await memberService.signup(input);
     const token = await authService.createToken(result);
 
@@ -106,7 +112,12 @@ memberController.getMemberDetail = async (req: ExtendedRequest, res: Response) =
 memberController.updateMember = async (req: ExtendedRequest, res: Response) => {
   try{
   const member: Member = req.member;
-  const input: MemberUpdateInput = req.body;
+  const input: MemberUpdateInput = {
+    memberNick: req.body.memberNick,
+    memberPhone: req.body.memberPhone,
+    memberAddress: req.body.memberAddress,
+    memberDesc: req.body.memberDesc,
+  };
   if(req.file){
    input.memberImage = req.file.path.replace(/\\/g, "/");
   }
