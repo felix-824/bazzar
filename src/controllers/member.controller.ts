@@ -170,7 +170,7 @@ memberController.verifyAuth = async (req: ExtendedRequest, res: Response, next: 
 
  memberController.verifyAdmin = async (req: ExtendedRequest, res: Response, next: NextFunction) =>{
     try{
-      const member = await memberService.getActiveMember(req.member?._id);
+      const member = await memberService.getActiveMember(String(req.member?._id ?? ''));
       
       if(member.memberType !== MemberType.ADMIN) {
         throw new Errors(HttpCode.FORBIDDEN, Message.NOT_AUTHENTICATED);

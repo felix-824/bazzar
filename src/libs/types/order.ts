@@ -1,5 +1,6 @@
-import { ObjectId } from 'mongoose';
+import type { Types } from 'mongoose';
 import { OrderStatus } from '../enums/order.enum';
+type ObjectId = Types.ObjectId;
 
 //Order DB'dagi umumiy order
 export interface Order {

@@ -1,11 +1,12 @@
 import mongoose, { Schema } from "mongoose";
+import type { Product } from '../libs/types/product';
 import {
   ProductCollection,
   ProductStatus,
   ProductUnit,
 } from "../libs/enums/product.enum";
 
-const productSchema = new Schema(
+const productSchema = new Schema<Product>(
   {
     productStatus: {
       type: String,

@@ -83,7 +83,17 @@ Positive ADMIN Atlas workflows, browser UI, actual PM2/Nginx/Ubuntu/TLS deployme
 
 ## Timeout remediation
 
-Installed runtime: Node 22.13.0, Mongoose 6.2.9 and MongoDB driver 4.3.1 (also used by connect-mongodb-session).
+Installed runtime: Node 22.13.0, Mongoose 6.13.15 and MongoDB driver 4.17.2 (also used by connect-mongodb-session).
+Mongoose 6.13.15 is a temporary same-major update, not a supported-major migration or production security approval.
+The driver remains affected by GHSA-qmhq-mh7j-xr7c when using SRV discovery:
+https://github.com/mongodb/node-mongodb-native/security/advisories/GHSA-qmhq-mh7j-xr7c
+The documented temporary mitigation is an Atlas-provided standard `mongodb://` seed-list URI instead of SRV.
+Before a separately approved production configuration change, obtain the full host/port list and replica-set name
+from the Atlas control plane; do not merely replace the scheme on the SRV hostname. Keep TLS and certificate/hostname
+verification enabled, the correct database and authSource, primary reads, and the existing timeout/retry policy.
+Both server.ts and the MongoDB session store use MONGO_URL, so every process/store client must use the same reviewed
+non-SRV configuration. No production connection setting is changed by this dependency update. Re-test failover and
+session persistence with isolated data before rollout; the mitigation does not remove the vulnerable driver from audit.
 This driver has no supported CSOT timeoutMS/per-query AbortSignal API. Do not add those options or mistake a timer
 for cancellation. The application and session store connections explicitly use:
 
@@ -116,7 +126,7 @@ No shared connection is forcibly closed on one request's deadline, which would i
 Socket timeout is an inactivity limit, not an absolute lifetime against an endlessly trickling/malicious endpoint;
 admission still bounds the number of outstanding auth commands. Event-loop stalls can delay timers.
 
-Driver 4.3.1 normally retries eligible reads/writes once when enabled, using server selection again; retryWrites at
+Driver 4.x normally retries eligible reads/writes once when enabled, using server selection again; retryWrites at
 the operation level does not disable its topology-wide retry decision. Both connection-level retry settings are therefore
 explicitly false. The application does not retry a timeout/unknown write outcome. A timeout may occur after MongoDB has
 applied the write: return safe 500 and clear the cookie, never claim rollback or successful server-side revocation.
@@ -133,10 +143,12 @@ and the opt-in real HTTP/Atlas suite. Wire tests exercise actual installed drive
 timeouts, recovery and late command completion. Short test-only runner budgets accelerate late-response checks;
 production's 15000ms default and shared-budget arithmetic are separately asserted. No new dependency is required.
 
-Atlas testing exposed a driver 4.3.1 graceful shutdown callback that could remain pending in pool close after idle
+Earlier Atlas testing exposed a driver 4.3.1 graceful shutdown callback that could remain pending in pool close after idle
 sockets had timed out. Test cleanup first stops HTTP work, verifies zero outstanding auth commands and deletes only
 owned records, then uses the public Mongoose connection.close(true) API for its own client. The read-only worker does
-the same on exit. A wire regression waits for an idle socket's real close event before verifying this shutdown path.
+the same on exit. The wire regression now waits for a nonresponsive operation to time out and its socket's real close
+event before verifying this shutdown path. Driver 4.17.2 does not apply the operation socket timeout to a healthy idle
+connection; the regression no longer assumes that an idle connection must expire after 10 seconds.
 Reusable wire fixtures call the public close(false) API while already disconnected to reset Mongoose 6.2's persistent
 force-close marker before opening the next isolated client; no private driver state is changed.
 No per-request production timeout forcibly closes a shared client. A cleanup watchdog and missing-summary guard make

@@ -101,9 +101,10 @@ test('pool exhaustion times out checkout while the held operation retains its ad
   },{maxPoolSize:1});
 });
 
-test('test shutdown force-closes an already timed-out idle socket after all operations drain', {timeout:18000}, async () => {
+test('test shutdown force-closes an already timed-out socket after all operations drain', {timeout:18000}, async () => {
   await connected(normal,async fixture=>{
-    assert.equal(await new Store().isRevoked(identity()),false);
+    fixture.handler=()=>{};
+    await assert.rejects(new Store().isRevoked(identity()),error=>error.name==='MongoNetworkTimeoutError');
     const used=await fixture.waitFor(command=>command.document.find==='jwt_revocations');
     await fixture.waitClosed(used.socket);
     assert.equal(authDeadline.pending(),0);

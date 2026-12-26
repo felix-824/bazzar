@@ -1,8 +1,9 @@
 import { Request } from "express";
+import type { Types } from 'mongoose';
 import { MemberStatus, MemberType } from "../enums/member.enum";
 
 export interface Member {
-    _id: string;
+    _id: string | Types.ObjectId;
     memberType: MemberType;
     memberStatus: MemberStatus;
     memberNick: string;

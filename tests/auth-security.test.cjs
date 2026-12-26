@@ -56,6 +56,23 @@ const token = (claims = { _id: id }, options = {}) => jwt.sign(typeof claims ===
   algorithm: 'HS256', ...(typeof claims === 'object' ? { expiresIn: 3600 } : {}), ...options,
 });
 const unexpectedQuery = () => assert.fail('Unexpected database query');
+
+for (const role of ['ADMIN', 'USER']) {
+  test(`Mongoose ObjectId identity uses the current database role ${role} for admin authorization`, async t => {
+    const objectId = new mongoose.Types.ObjectId(id);
+    const lookup = currentMember(t, fixture({ _id: objectId, memberType: role }));
+    const req = { member: fixture({ _id: objectId, memberType: 'ADMIN' }) };
+    const res = response();
+    let nextCalls = 0;
+    await memberController.verifyAdmin(req, res, () => { nextCalls++; });
+    assert.equal(lookup.mock.callCount(), 1);
+    assert.equal(lookup.mock.calls[0].arguments[0], id);
+    assert.equal(nextCalls, role === 'ADMIN' ? 1 : 0);
+    if (role === 'USER') assert.equal(res.statusCode, 403);
+    else assert.equal(req.member.memberType, 'ADMIN');
+  });
+}
+
 async function expectDenied(middleware, req, res) {
   let nextCalls = 0;
   await middleware(req, res, () => { nextCalls++; });

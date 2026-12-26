@@ -1,7 +1,8 @@
 import mongoose, { Schema } from "mongoose";
+import type { Order } from '../libs/types/order';
 import { OrderStatus } from "../libs/enums/order.enum";
 
-const orderSchema = new Schema(
+const orderSchema = new Schema<Order>(
   {
     orderTotal: {
       type: Number,

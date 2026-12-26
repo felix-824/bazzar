@@ -7,6 +7,7 @@ import Errors, { HttpCode, Message } from '../libs/Errors';
 import { OrderStatus } from '../libs/enums/order.enum';
 import ProductModel from '../schema/Product.model';
 import { ProductStatus } from '../libs/enums/product.enum';
+import type { Member } from '../libs/types/member';
 
 class OrderService {
   private readonly orderModel;
@@ -19,7 +20,7 @@ class OrderService {
     this.productModel = ProductModel;
   }
 
-  public async createOrder(memberId: string, input: OrderInput): Promise<Order> {
+  public async createOrder(memberId: Member['_id'], input: OrderInput): Promise<Order> {
     // 1. Frontenddan orderItems kelganini tekshiramiz.
     // Agar savat bo'sh bo'lsa, order yaratmaymiz.
     if (!input.orderItems || input.orderItems.length === 0) {
@@ -110,7 +111,7 @@ class OrderService {
     return order;
   }
 
-  public async getOrders(memberId: string, inquiry: OrderInquiry): Promise<Order[]> {
+  public async getOrders(memberId: Member['_id'], inquiry: OrderInquiry): Promise<Order[]> {
     // 1. Login qilgan userning memberId sini
     // MongoDB ObjectId formatiga o'tkazamiz.
     const memberObjectId = shapeIntoMongooseObjectId(memberId);
@@ -339,7 +340,7 @@ class OrderService {
     return order;
   }
 
-  public async cancelOrder(memberId: string, orderId: string): Promise<Order> {
+  public async cancelOrder(memberId: Member['_id'], orderId: string): Promise<Order> {
     const memberObjectId = shapeIntoMongooseObjectId(memberId);
 
     // 2. Bekor qilinadigan orderId ni ham
