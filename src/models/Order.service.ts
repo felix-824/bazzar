@@ -1,5 +1,6 @@
-import { ObjectId } from 'mongoose';
-import OrderModel from '../schema/Order.model';
+import { Types } from 'mongoose';
+import { createHash } from 'crypto';
+import OrderModel, { CHECKOUT_INDEX } from '../schema/Order.model';
 import OrderItemModel from '../schema/OrderItem.model';
 import { Order, OrderInput, OrderInquiry, OrderUpdateInput } from '../libs/types/order';
 import { shapeIntoMongooseObjectId } from '../libs/config';
@@ -8,6 +9,56 @@ import { OrderStatus } from '../libs/enums/order.enum';
 import ProductModel from '../schema/Product.model';
 import { ProductStatus } from '../libs/enums/product.enum';
 import type { Member } from '../libs/types/member';
+import { orderTransaction } from '../libs/order-transaction';
+
+const readyStores = new WeakMap<object, object>();
+export async function initializeOrderStore(): Promise<void> {
+  readyStores.delete(OrderModel);
+  if (OrderModel.db.readyState !== 1 || !OrderModel.db.db) throw new Error('Order store unavailable');
+  const topology = await OrderModel.db.db.command({ hello: 1, maxTimeMS: 5000 });
+  if ((!topology.setName && topology.msg !== 'isdbgrid') || !Number.isFinite(topology.logicalSessionTimeoutMinutes)) {
+    throw new Error('MongoDB transaction support required');
+  }
+  await OrderModel.collection.createIndex(CHECKOUT_INDEX.key, { ...CHECKOUT_INDEX.options, maxTimeMS: 5000 });
+  const indexes = await OrderModel.collection.listIndexes({ maxTimeMS: 5000 }).toArray();
+  const index = indexes.find(value => value.name === CHECKOUT_INDEX.options.name);
+  if (!index?.unique || index.sparse || index.collation ||
+      JSON.stringify(index.key) !== JSON.stringify(CHECKOUT_INDEX.key) ||
+      JSON.stringify(index.partialFilterExpression) !== JSON.stringify(CHECKOUT_INDEX.options.partialFilterExpression)) {
+    throw new Error('Required checkout index unavailable');
+  }
+  // Create the item collection/index before the first snapshot transaction.
+  await OrderItemModel.collection.createIndex({ orderId: 1 }, { name: 'order_items_order', maxTimeMS: 5000 });
+  readyStores.set(OrderModel, OrderModel.db.db);
+}
+
+function objectId(value: unknown): Types.ObjectId {
+  if (!(typeof value === 'string' || value instanceof Types.ObjectId) || !/^[a-f\d]{24}$/i.test(String(value))) {
+    throw new Errors(HttpCode.BAD_REQUEST, Message.CREATE_FAILED);
+  }
+  return new Types.ObjectId(String(value));
+}
+
+export function normalizeOrderItems(input: unknown): { productId: Types.ObjectId; itemQuantity: number }[] {
+  const items = (input as OrderInput | null)?.orderItems;
+  if (!Array.isArray(items) || !items.length || items.length > 100) throw new Errors(HttpCode.BAD_REQUEST, Message.CREATE_FAILED);
+  const grouped = new Map<string, number>();
+  for (const item of items) {
+    const id = objectId(item?.productId).toHexString();
+    if (!Number.isSafeInteger(item?.itemQuantity) || item.itemQuantity <= 0) throw new Errors(HttpCode.BAD_REQUEST, Message.CREATE_FAILED);
+    const quantity = (grouped.get(id) || 0) + item.itemQuantity;
+    if (!Number.isSafeInteger(quantity)) throw new Errors(HttpCode.BAD_REQUEST, Message.CREATE_FAILED);
+    grouped.set(id, quantity);
+  }
+  return [...grouped].sort(([a], [b]) => a.localeCompare(b)).map(([id, quantity]) => ({ productId: new Types.ObjectId(id), itemQuantity: quantity }));
+}
+
+function publicOrder(order: Order): Order {
+  const result = { ...order };
+  delete result.checkoutKey;
+  delete result.checkoutFingerprint;
+  return result;
+}
 
 class OrderService {
   private readonly orderModel;
@@ -20,95 +71,64 @@ class OrderService {
     this.productModel = ProductModel;
   }
 
-  public async createOrder(memberId: Member['_id'], input: OrderInput): Promise<Order> {
-    // 1. Frontenddan orderItems kelganini tekshiramiz.
-    // Agar savat bo'sh bo'lsa, order yaratmaymiz.
-    if (!input.orderItems || input.orderItems.length === 0) {
+  public async createOrder(memberId: Member['_id'], input: OrderInput, requestKey: unknown): Promise<Order> {
+    const owner = objectId(memberId);
+    const items = normalizeOrderItems(input);
+    if (typeof requestKey !== 'string' || !/^[a-zA-Z0-9_-]{16,128}$/.test(requestKey)) {
       throw new Errors(HttpCode.BAD_REQUEST, Message.CREATE_FAILED);
     }
-
-    // 2. Tekshirilgan order itemlarni vaqtincha shu arrayga yig'amiz.
-    // Keyin ularni OrderItem collectionga saqlaymiz.
-    const preparedItems = [];
-
-    // 3. Mahsulotlarning umumiy narxini hisoblash uchun.
-    // Boshlanishida total = 0.
-    let orderTotal = 0;
-
-    // 4. Frontend yuborgan har bir mahsulotni bittadan tekshiramiz.
-    for (const item of input.orderItems) {
-      // 5. Mahsulot soni 0 yoki minus bo'lishi mumkin emas.
-      if (item.itemQuantity <= 0) {
-        throw new Errors(HttpCode.BAD_REQUEST, Message.CREATE_FAILED);
-      }
-
-      // 6. Frontenddan kelgan productId ni
-      // MongoDB ObjectId formatiga o'tkazamiz.
-      const productId = shapeIntoMongooseObjectId(item.productId);
-
-      // 7. Productni database'dan topamiz.
-      // Faqat PROCESS holatidagi productni olish mumkin.
-      const product = await this.productModel.findOne({
-        _id: productId,
-        productStatus: ProductStatus.PROCESS,
+    if (this.orderModel.db.readyState !== 1 || readyStores.get(this.orderModel) !== this.orderModel.db.db) {
+      throw new Error('Checkout index not initialized');
+    }
+    const fingerprint = createHash('sha256').update(JSON.stringify(items)).digest('hex');
+    const existing = async () => {
+      const order = await this.orderModel.findOne({ memberId: owner, checkoutKey: requestKey })
+        .select('+checkoutFingerprint').read('primary').readConcern('linearizable').maxTimeMS(5000).lean().exec();
+      if (!order) return null;
+      if (order.checkoutFingerprint !== fingerprint) throw new Errors(HttpCode.BAD_REQUEST, Message.CREATE_FAILED);
+      return publicOrder(order);
+    };
+    const replay = await existing();
+    if (replay) return replay;
+    try {
+      return await orderTransaction(this.orderModel.db, async session => {
+        const [order] = await this.orderModel.create([{ memberId: owner, checkoutKey: requestKey,
+          checkoutFingerprint: fingerprint, orderTotal: 3000, orderDelivery: 3000 }], { session });
+        const products = await this.productModel.find({ _id: { $in: items.map(item => item.productId) } })
+          .session(session).maxTimeMS(5000).lean().exec();
+        const prepared = [];
+        let subtotal = 0;
+        for (const item of items) {
+          const product = products.find(value => String(value._id) === String(item.productId));
+          if (!product || product.productStatus !== ProductStatus.PROCESS) throw new Errors(HttpCode.NOT_FOUND, Message.NO_DATA_FOUND);
+          if (!Number.isSafeInteger(product.productLeftCount) || product.productLeftCount < item.itemQuantity ||
+              !Number.isSafeInteger(product.productPrice) || product.productPrice < 0) {
+            throw new Errors(HttpCode.BAD_REQUEST, Message.CREATE_FAILED);
+          }
+          subtotal += product.productPrice * item.itemQuantity;
+          if (!Number.isSafeInteger(subtotal + 3000)) throw new Errors(HttpCode.BAD_REQUEST, Message.CREATE_FAILED);
+          prepared.push({ productId: item.productId, itemQuantity: item.itemQuantity, itemPrice: product.productPrice });
+        }
+        for (const item of items) {
+          const changed = await this.productModel.updateOne({ _id: item.productId, productStatus: ProductStatus.PROCESS,
+            productLeftCount: { $gte: item.itemQuantity } }, { $inc: { productLeftCount: -item.itemQuantity } },
+            { session, maxTimeMS: 5000 }).exec();
+          if (changed.matchedCount !== 1) throw new Errors(HttpCode.BAD_REQUEST, Message.CREATE_FAILED);
+        }
+        order.orderTotal = subtotal + 3000;
+        await order.save({ session });
+        await this.orderItemModel.insertMany(prepared.map(item => ({ ...item, orderId: order._id })), { session, ordered: true });
+        return publicOrder(order.toObject());
       });
-
-      // 8. Product topilmasa order yaratishni to'xtatamiz.
-      if (!product) {
-        throw new Errors(HttpCode.NOT_FOUND, Message.NO_DATA_FOUND);
+    } catch (error: any) {
+      // A duplicate reservation may surface as E11000 or an exhausted write conflict.
+      // Confirm a committed matching order; never retry writes to reconcile an uncertain result.
+      if (error?.code === 11000 || error.hasErrorLabel?.('TransientTransactionError')) {
+        const replay = await existing();
+        if (replay) return replay;
       }
-
-      // 9. Omborda yetarli mahsulot borligini tekshiramiz.
-      // Masalan: omborda 3 ta bo'lsa, user 5 ta ola olmaydi.
-      if (product.productLeftCount < item.itemQuantity) {
-        throw new Errors(HttpCode.BAD_REQUEST, Message.CREATE_FAILED);
-      }
-
-      // 10. Sotib olinayotgan miqdorni ombordagi mahsulotdan ayiramiz.
-      // Masalan: 31 - 2 = 29.
-      product.productLeftCount -= item.itemQuantity;
-
-      // 11. Yangilangan productLeftCount ni database'ga saqlaymiz.
-      await product.save();
-
-      // 12. Product narxini FRONTENDDAN emas, DATABASEDAN olamiz.
-      // Narx × sonini orderTotal ga qo'shib boramiz.
-      // Masalan: 4001 × 2 = 8002.
-      orderTotal += product.productPrice * item.itemQuantity;
-
-      // 13. Tekshirilgan mahsulotni preparedItems ga qo'shamiz.
-      // itemPrice ham database'dagi haqiqiy productPrice'dan olinadi.
-      preparedItems.push({
-        productId: product._id,
-        itemQuantity: item.itemQuantity,
-        itemPrice: product.productPrice,
-      });
-    } // 14. for loop shu yerda tugaydi.
-
-    // 15. Yetkazib berish narxini backend belgilaydi.
-    // Frontend delivery narxini o'zi yubormaydi.
-    const orderDelivery = 3000;
-
-    // 16. Asosiy Order documentini yaratamiz.
-    // orderTotal = mahsulotlar jami + delivery.
-    const order = await this.orderModel.create({
-      orderTotal: orderTotal + orderDelivery,
-      orderDelivery,
-      memberId: shapeIntoMongooseObjectId(memberId),
-    });
-
-    // 17. Har bir OrderItemga yangi yaratilgan
-    // Orderning _id sini orderId sifatida biriktiramiz.
-    const orderItems = preparedItems.map((item) => ({
-      ...item,
-      orderId: order._id,
-    }));
-
-    // 18. Barcha OrderItemlarni database'ga bir vaqtda saqlaymiz.
-    await this.orderItemModel.insertMany(orderItems);
-
-    // 19. Yaratilgan Orderni controllerga qaytaramiz.
-    return order;
+      throw error;
+    }
   }
 
   public async getOrders(memberId: Member['_id'], inquiry: OrderInquiry): Promise<Order[]> {
@@ -137,6 +157,7 @@ class OrderService {
         {
           $match: match,
         },
+        { $project: { checkoutKey: 0, checkoutFingerprint: 0 } },
 
         // 6. Orderlarni updatedAt bo'yicha tartiblaymiz.
         // -1 = eng yangi yangilangan order birinchi chiqadi.
@@ -267,6 +288,8 @@ class OrderService {
         {
           $project: {
             'memberData.memberPassword': 0,
+            'memberData.authVersion': 0,
+            checkoutKey: 0, checkoutFingerprint: 0,
           },
         },
       ])
@@ -277,116 +300,32 @@ class OrderService {
   }
 
   public async updateOrderByAdmin(orderId: string, input: OrderUpdateInput): Promise<Order> {
-    // 1. Router/Controllerdan kelgan orderId ni
-    // MongoDB ObjectId formatiga o'tkazamiz.
-    const orderObjectId = shapeIntoMongooseObjectId(orderId);
-
-    // 2. Shu _id bo'yicha Orderni database'dan qidiramiz.
-    const order = await this.orderModel.findById(orderObjectId);
-
-    // 3. Agar bunday Order topilmasa xatolik qaytaramiz.
-    if (!order) {
-      throw new Errors(HttpCode.NOT_FOUND, Message.NO_DATA_FOUND);
-    }
-
-    // 4. Order status qaysi statusdan qaysi statusga
-    // o'tishi mumkinligini belgilaymiz.
-    //
-    // PAUSE   -> PROCESS mumkin
-    // PROCESS -> FINISH mumkin
-    // FINISH  -> boshqa statusga o'tmaydi
-    // DELETE  -> boshqa statusga o'tmaydi
-    const allowedTransitions: Record<OrderStatus, OrderStatus[]> = {
-      [OrderStatus.PAUSE]: [OrderStatus.PROCESS],
-      [OrderStatus.PROCESS]: [OrderStatus.FINISH],
-      [OrderStatus.FINISH]: [],
-      [OrderStatus.DELETE]: [],
-    };
-
-    // 5. Admin yuborgan yangi orderStatusni olamiz.
-    // Masalan input.orderStatus = PROCESS.
-    const nextStatus = input.orderStatus;
-
-    // 6. Yangi statusni tekshiramiz:
-    //
-    // Birinchi shart:
-    // nextStatus OrderStatus enum ichida mavjudmi?
-    //
-    // Ikkinchi shart:
-    // Hozirgi statusdan nextStatusga o'tishga ruxsat bormi?
-    //
-    // Masalan:
-    // PAUSE -> PROCESS  ✅
-    // PAUSE -> FINISH   ❌
-    // FINISH -> PROCESS ❌
-    if (
-      !Object.values(OrderStatus).includes(nextStatus) ||
-      !allowedTransitions[order.orderStatus as OrderStatus].includes(nextStatus)
-    ) {
-      throw new Errors(HttpCode.BAD_REQUEST, Message.UPDATE_FAILED);
-    }
-
-    // 7. Tekshiruvlardan o'tgan bo'lsa,
-    // Orderning eski statusini yangi statusga almashtiramiz.
-    //
-    // Masalan:
-    // PAUSE -> PROCESS
-    order.orderStatus = nextStatus;
-
-    // 8. O'zgargan Orderni database'ga saqlaymiz.
-    await order.save();
-
-    // 9. Yangilangan Orderni Controllerga qaytaramiz.
-    return order;
+    const previous = input?.orderStatus === OrderStatus.PROCESS ? OrderStatus.PAUSE :
+      input?.orderStatus === OrderStatus.FINISH ? OrderStatus.PROCESS : undefined;
+    if (!previous) throw new Errors(HttpCode.BAD_REQUEST, Message.UPDATE_FAILED);
+    const order = await this.orderModel.findOneAndUpdate({ _id: objectId(orderId), orderStatus: previous },
+      { $set: { orderStatus: input.orderStatus } }, { new: true, runValidators: true, maxTimeMS: 5000,
+        writeConcern: { w: 'majority', wtimeout: 5000 } }).lean().exec();
+    if (!order) throw new Errors(HttpCode.BAD_REQUEST, Message.UPDATE_FAILED);
+    return publicOrder(order);
   }
 
   public async cancelOrder(memberId: Member['_id'], orderId: string): Promise<Order> {
-    const memberObjectId = shapeIntoMongooseObjectId(memberId);
-
-    // 2. Bekor qilinadigan orderId ni ham
-    // MongoDB ObjectId formatiga o'tkazamiz.
-    const orderObjectId = shapeIntoMongooseObjectId(orderId);
-
-    // 3. Database'dan orderni topamiz va statusini yangilaymiz.
-    const result = await this.orderModel.findOneAndUpdate(
-      // 4. Orderni topish uchun 3 ta shartni tekshiramiz:
-      // - _id shu orderId bo'lishi kerak
-      // - memberId login qilgan userniki bo'lishi kerak
-      // - orderStatus faqat PAUSE bo'lishi kerak
-      {
-        _id: orderObjectId,
-        memberId: memberObjectId,
-        orderStatus: OrderStatus.PAUSE,
-      },
-
-      // 5. Yuqoridagi shartlarga mos Order topilsa,
-      // uning statusini DELETE ga o'zgartiramiz.
-      // Ya'ni orderni DBdan o'chirmaymiz, bekor qilingan deb belgilaymiz.
-      {
-        orderStatus: OrderStatus.DELETE,
-      },
-
-      // 6. new: true yangi, ya'ni statusi o'zgargan
-      // Orderni result sifatida qaytaradi.
-      {
-        new: true,
-      },
-    );
-
-    // 7. Agar mos Order topilmasa result null bo'ladi.
-    // Masalan:
-    // - order boshqa userniki bo'lsa
-    // - order PROCESS bo'lsa
-    // - order FINISH bo'lsa
-    // - order allaqachon DELETE bo'lsa
-    // shunda xatolik qaytaramiz.
-    if (!result) {
-      throw new Errors(HttpCode.BAD_REQUEST, Message.UPDATE_FAILED);
-    }
-
-    // 8. Statusi DELETE ga o'zgargan Orderni
-    // Controllerga qaytaramiz.
-    return result;
+    const owner = objectId(memberId), id = objectId(orderId);
+    return orderTransaction(this.orderModel.db, async session => {
+      const order = await this.orderModel.findOneAndUpdate({ _id: id, memberId: owner, orderStatus: OrderStatus.PAUSE },
+        { $set: { orderStatus: OrderStatus.DELETE } }, { new: true, runValidators: true, session, maxTimeMS: 5000 }).lean().exec();
+      if (!order) throw new Errors(HttpCode.BAD_REQUEST, Message.UPDATE_FAILED);
+      const rows = await this.orderItemModel.find({ orderId: id }).session(session).maxTimeMS(5000).lean().exec();
+      const items = normalizeOrderItems({ orderItems: rows });
+      for (const item of items) {
+        const changed = await this.productModel.updateOne({ _id: item.productId,
+          productLeftCount: { $gte: 0, $lte: Number.MAX_SAFE_INTEGER - item.itemQuantity, $mod: [1, 0] } },
+          { $inc: { productLeftCount: item.itemQuantity } }, { session, maxTimeMS: 5000 }).exec();
+        if (changed.matchedCount !== 1) throw new Errors(HttpCode.BAD_REQUEST, Message.UPDATE_FAILED);
+      }
+      return publicOrder(order);
+    });
   }
 }
 

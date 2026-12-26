@@ -9,6 +9,8 @@ export interface Order {
   orderDelivery: number;
   orderStatus: OrderStatus;
   memberId: ObjectId;
+  checkoutKey?: string; // Internal idempotency metadata, excluded from API responses.
+  checkoutFingerprint?: string;
   createdAt: Date;
   updatedAt: Date;
 }

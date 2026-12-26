@@ -231,6 +231,18 @@ test('CSRF rejection precedes upgraded body-parser errors', async t => {
   assert.equal(response.cookies.length, 0);
 });
 
+test('trusted storefront checkout preflight permits the idempotency header with credentials', async t => {
+  const target = await localApp(t);
+  const response = await request(target, '/order/create', { method: 'OPTIONS', headers: {
+    'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'content-type,idempotency-key',
+  } });
+  assert.equal(response.status, 204);
+  assert.equal(response.headers.get('access-control-allow-origin'), 'http://localhost:5173');
+  assert.equal(response.headers.get('access-control-allow-credentials'), 'true');
+  assert.match(response.headers.get('access-control-allow-headers'), /idempotency-key/i);
+  assert.equal(target.state.accepted, 0);
+});
+
 for (const type of ['JSON','form','multipart']) {
   test(`CSRF covers legitimate and unauthorized ${type} requests`, async t => {
     const target = await localApp(t);

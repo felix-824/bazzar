@@ -25,11 +25,20 @@ const orderSchema = new Schema<Order>(
       required: true,
       ref: "Member",
     },
+    checkoutKey: { type: String, select: false },
+    checkoutFingerprint: { type: String, select: false },
   },
   {
     timestamps: true,
     collection: "orders",
   }
 );
+
+export const CHECKOUT_INDEX = {
+  key: { memberId: 1, checkoutKey: 1 } as const,
+  options: { name: 'member_checkout_unique', unique: true,
+    partialFilterExpression: { checkoutKey: { $type: 'string' } } },
+};
+orderSchema.index(CHECKOUT_INDEX.key, CHECKOUT_INDEX.options);
 
 export default mongoose.model("Order", orderSchema);

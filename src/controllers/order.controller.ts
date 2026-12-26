@@ -17,7 +17,7 @@ orderController.createOrder = async (
     const memberId = req.member._id;
     const input: OrderInput = req.body;
 
-    const result = await orderService.createOrder(memberId, input);
+    const result = await orderService.createOrder(memberId, input, req.get('Idempotency-Key'));
 
     res.status(HttpCode.CREATED).json(result);
   } catch (err) {
