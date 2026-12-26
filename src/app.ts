@@ -7,6 +7,7 @@ import cookieParser from "cookie-parser";
 import routerAdmin from "./router-admin";
 import path from "path";
 import { getSecurityConfig, installRequestSecurity, secureSession, validateSessionSecret } from './libs/security';
+import { serveUploadedImages } from './libs/utils/uploader';
 
 
 
@@ -81,7 +82,7 @@ app.use(
 
 app.use(
     "/uploads",
-    express.static("./uploads")
+    serveUploadedImages()
 );
 
 

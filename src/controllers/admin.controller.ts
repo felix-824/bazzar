@@ -9,6 +9,7 @@ import { ProductInput, ProductUpdateInput } from "../libs/types/product";
 import { ProductStatus } from "../libs/enums/product.enum";
 import OrderService from "../models/Order.service";
 import { clearSessionCookie } from '../libs/security';
+import { imageWrite, finishImages, productFormInput } from '../libs/utils/uploader';
 
 const memberService = new MemberService();
 const orderService = new OrderService();
@@ -201,7 +202,7 @@ adminController.createProduct = async (
     res: Response
 ) => {
     try {
-        const input: ProductInput = req.body;
+        const input = productFormInput(req) as ProductInput;
 
         if (req.files && Array.isArray(req.files)) {
             input.productImages = req.files.map(
@@ -210,10 +211,12 @@ adminController.createProduct = async (
             );
         }
 
-        await productService.createProduct(input);
+        await productService.createProduct(input, imageWrite(req));
+        await finishImages(req);
 
         res.redirect("/admin/product/all");
     } catch (err) {
+        await finishImages(req);
         console.log(
             "Error, Admin EJS createProduct:",
             err
@@ -235,7 +238,7 @@ adminController.updateProduct = async (
         const productId = req.params.id as string;
 
         // 2. Edit formdan kelgan yangi ma'lumotlar.
-        const input: ProductUpdateInput = req.body;
+        const input: ProductUpdateInput = productFormInput(req);
 
         // 3. Agar admin yangi rasm tanlagan bo'lsa,
         // multer ularni req.files ichiga joylaydi.
@@ -253,14 +256,16 @@ adminController.updateProduct = async (
         // 4. Mavjud service orqali productni yangilaymiz.
         await productService.updateProduct(
             productId,
-            input
+            input, imageWrite(req)
         );
+        await finishImages(req);
 
         // 5. JSON qaytarmaymiz.
         // EJS Products sahifasiga qaytamiz.
         res.redirect("/admin/product/all");
 
     } catch (err) {
+        await finishImages(req);
         console.log(
             "Error, Admin EJS updateProduct:",
             err

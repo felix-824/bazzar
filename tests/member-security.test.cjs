@@ -483,12 +483,12 @@ test('signup and profile routes retain upload middleware and profile authenticat
   const update = router.stack.find((layer) => layer.route?.path === '/member/update').route;
   assert.equal(signup.methods.post, true);
   assert.equal(signup.stack.length, 2);
-  assert.equal(signup.stack[0].handle.name, 'multerMiddleware');
+  assert.equal(signup.stack[0].handle.name, 'secureImageUpload');
   assert.equal(signup.stack[1].handle, memberController.signup);
   assert.equal(update.methods.post, true);
   assert.equal(update.stack.length, 3);
   assert.equal(update.stack[0].handle, memberController.verifyAuth);
-  assert.equal(update.stack[1].handle.name, 'multerMiddleware');
+  assert.equal(update.stack[1].handle.name, 'secureImageUpload');
   assert.equal(update.stack[2].handle, memberController.updateMember);
 });
 
@@ -532,7 +532,7 @@ test('administrator product and order mutations retain guards and service delega
   assert.deepEqual(create.mock.calls[0].arguments[0], {
     productName: 'Isolated product', productImages: ['uploads/products/test.png'],
   });
-  assert.deepEqual(update.mock.calls[0].arguments, [OTHER_ID, { productName: 'Updated product' }]);
+  assert.deepEqual(update.mock.calls[0].arguments, [OTHER_ID, { productName: 'Updated product' }, undefined]);
   assert.deepEqual(update.mock.calls[1].arguments, [OTHER_ID, { productStatus: 'DELETE' }]);
   assert.deepEqual(order.mock.calls[0].arguments, [OTHER_ID, { orderStatus: 'PROCESS' }]);
 });

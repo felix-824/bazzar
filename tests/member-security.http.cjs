@@ -23,7 +23,8 @@ const names = new Set(['normal', 'protected', 'multipart'].map(name => `${prefix
 const phones = new Set([...names].map(name => `${name}-phone`));
 const owned = new Map();
 const outcomes = [];
-const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
+const sharp = require('sharp');
+let png;
 const injectedId = new mongoose.Types.ObjectId();
 let stage = 'configuration';
 let authVerified = false;
@@ -36,6 +37,7 @@ let writeCount = 0;
 let safetyBlocks = 0;
 let orphanUploadsObserved = 0;
 let cleanup;
+let concurrentMemberWriteAttempts = 0;
 let sessionStore;
 let fixtureSessionId;
 const fixtureKey = crypto.randomBytes(32).toString('hex');
@@ -187,17 +189,21 @@ async function verifySignup(response, nick) {
 }
 
 async function imageFiles() {
-  return fs.readdir(path.join(tempRoot, 'uploads', 'members'));
+  const root = path.join(tempRoot, 'uploads', 'members');
+  return (await fs.readdir(root, { recursive: true, withFileTypes: true })).filter(item => item.isFile())
+    .map(item => path.relative(root, path.join(item.parentPath || item.path, item.name))).sort();
 }
 
 async function verifyImage(saved) {
-  assert.match(saved.memberImage, /^uploads\/members\/[a-f0-9-]+\.png$/);
+  assert.match(saved.memberImage, /^uploads\/members\/managed\/[a-f0-9-]+\.png$/);
   const file = path.resolve(tempRoot, saved.memberImage);
-  assert.equal(path.dirname(file), path.join(tempRoot, 'uploads', 'members'));
-  assert.deepEqual(await fs.readFile(file), png);
+  assert.equal(path.dirname(file), path.join(tempRoot, 'uploads', 'members', 'managed'));
+  const stored = await fs.readFile(file);
+  assert.deepEqual(await sharp(stored).raw().toBuffer(), await sharp(png).raw().toBuffer());
   const response = await fetch(`${base}/${saved.memberImage}`, { signal: AbortSignal.timeout(10000) });
   assert.equal(response.status, 200);
-  assert.deepEqual(Buffer.from(await response.arrayBuffer()), png);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), stored);
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
 }
 
 async function main() {
@@ -223,12 +229,14 @@ async function main() {
   mongoose.set('autoIndex', false);
   mongoose.set('debug', false);
   mongoose.set('bufferCommands', false);
+  png = await sharp({ create: { width: 8, height: 6, channels: 4, background: '#127744' } }).png().toBuffer();
   stage = 'database_connection';
   await connectTestDatabase(config.MONGO_TEST);
   emit({ isolation: 'PASS', database: DATABASE, restricted_readWrite: true, credentials_source: '.env.test', production_env_loaded: false });
 
   tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'bazzar-http-smoke-'));
   await fs.mkdir(path.join(tempRoot, 'uploads', 'members'), { recursive: true });
+  process.env.UPLOAD_ROOT = path.join(tempRoot, 'uploads');
   process.chdir(tempRoot); // Real diskStorage's relative destination now points only into this run's directory.
   const express = require('express');
   const cookieParser = require('cookie-parser');
@@ -261,7 +269,7 @@ async function main() {
   });
   app.get('/_smoke/admin-authorized', adminController.verifyAdminSession, (req, res) => res.json({ authorized: true }));
   app.get('/_smoke/customer-authorized', memberController.verifyAuth, (req, res) => res.json(req.member));
-  app.use('/uploads', express.static(path.join(tempRoot, 'uploads')));
+  app.use('/uploads', require('../src/libs/utils/uploader').serveUploadedImages());
   app.use('/admin', routerAdmin);
   app.use('/', router);
   app.use((error, req, res, next) => res.status(400).json({ message: 'Smoke request rejected' }));
@@ -427,7 +435,7 @@ async function main() {
     safeError(await request('/member/update', { jar, form }), 'Update is failed!');
     assert.deepEqual(snapshot(await document(normal._id)), before);
   });
-  await check('failed_multipart_validation_keeps_database_image_and_records_orphan_risk', async () => {
+  await check('failed_multipart_validation_preserves_old_image_and_cleans_new_upload', async () => {
     const before = snapshot(await document(normal._id));
     const files = await imageFiles();
     const form = new FormData();
@@ -436,6 +444,7 @@ async function main() {
     safeError(await request('/member/update', { jar, form }), 'Update is failed!');
     assert.deepEqual(snapshot(await document(normal._id)), before);
     orphanUploadsObserved = (await imageFiles()).filter(file => !files.includes(file)).length;
+    assert.equal(orphanUploadsObserved, 0);
   });
   await check('original_password_still_logs_in_and_injected_password_is_rejected', async () => {
     const before = snapshot(await document(normal._id));
@@ -453,6 +462,7 @@ async function main() {
   });
   await authenticationCases({ normal, currentNick, jar, uri: config.MONGO_TEST });
   await cookieAndCsrfCases({ normal, currentNick, jar });
+  await uploadCases({ normal, protectedMember, currentNick, jar });
   assert.equal(safetyBlocks, 0);
 }
 
@@ -605,6 +615,7 @@ async function cookieAndCsrfCases({ normal, currentNick, jar }) {
     ['null_origin', { origin: 'null', headers: { Referer: 'http://localhost:5173/profile' } }],
     ['untrusted_origin', { origin: 'https://evil.example' }],
     ['suffix_origin', { origin: 'http://localhost:5173.evil.example' }],
+    ['valid_hostname_suffix_spoof', { origin: 'http://localhost.evil.example:5173' }],
     ['cross_site_metadata', { headers: { 'Sec-Fetch-Site': 'cross-site' } }],
     ['forwarded_host_spoof', { origin: 'https://evil.example', headers: { 'X-Forwarded-Host': 'localhost:3001' } }],
   ]) {
@@ -678,6 +689,73 @@ async function cookieAndCsrfCases({ normal, currentNick, jar }) {
   });
 }
 
+async function uploadCases({ normal, protectedMember, currentNick, jar }) {
+  assert.equal((await request('/member/login', { jar, json: { memberNick: currentNick, memberPassword: password } })).status, 200);
+  for (const kind of ['unsupported_svg', 'active_html', 'extension_spoof', 'mime_spoof', 'truncated_png', 'oversized', 'excess_files', 'excess_fields', 'large_field', 'traversal_filename', 'wrong_field']) {
+    await check(`upload_${kind}_returns_400_without_database_or_disk_change`, async () => {
+      const before = snapshot(await document(normal._id)); const files = await imageFiles();
+      const form = new FormData(); let data = png; let name = 'image.png'; let mime = 'image/png'; let field = 'memberImage';
+      if (kind === 'unsupported_svg') { data = Buffer.from('<svg onload="alert(1)"/>'); name = 'active.svg'; mime = 'image/svg+xml'; }
+      if (kind === 'active_html') { data = Buffer.from('<script>alert(1)</script>'); }
+      if (kind === 'extension_spoof') { name = 'photo.jpg'; mime = 'image/jpeg'; }
+      if (kind === 'mime_spoof') mime = 'text/plain';
+      if (kind === 'truncated_png') data = png.subarray(0, png.length - 20);
+      if (kind === 'oversized') data = Buffer.alloc(5*1024*1024+1);
+      if (kind === 'traversal_filename') name = '../escape.png';
+      if (kind === 'wrong_field') field = 'otherImage';
+      form.append(field, new Blob([data], { type: mime }), name);
+      if (kind === 'excess_files') form.append('memberImage', new Blob([png], { type: 'image/png' }), 'second.png');
+      if (kind === 'excess_fields') for (let index = 0; index < 21; index++) form.append(`field${index}`, 'value');
+      if (kind === 'large_field') form.append('memberDesc', 'x'.repeat(16*1024+1));
+      safeError(await request('/member/update', { jar, form }), 'Update is failed!');
+      assert.deepEqual(snapshot(await document(normal._id)), before); assert.deepEqual(await imageFiles(), files);
+    });
+  }
+  await check('image_replacement_commits_new_path_then_removes_unreferenced_previous_managed_image', async () => {
+    const before = await document(normal._id); const oldPath = path.resolve(tempRoot, before.memberImage);
+    const form = new FormData(); form.append('memberImage', new Blob([png], { type: 'image/png' }), 'replacement.png');
+    assert.equal((await request('/member/update', { jar, form })).status, 200);
+    const after = await document(normal._id); assert.notEqual(after.memberImage, before.memberImage); await verifyImage(after);
+    assert.equal(await fs.stat(oldPath).then(() => true, () => false), false);
+  });
+  await check('successful_replacement_preserves_an_image_referenced_by_another_owned_test_account', async () => {
+    const before = await document(normal._id); databaseGuard();
+    assert.equal(owned.has(String(protectedMember._id)), true);
+    const update = await Member.collection.updateOne({ _id: protectedMember._id, memberPhone: owned.get(String(protectedMember._id)) }, { $set: { memberImage: before.memberImage } });
+    writeCount++; assert.equal(update.matchedCount, 1);
+    const form = new FormData(); form.append('memberImage', new Blob([png], { type: 'image/png' }), 'shared-replacement.png');
+    assert.equal((await request('/member/update', { jar, form })).status, 200);
+    assert.equal((await document(protectedMember._id)).memberImage, before.memberImage);
+    assert.equal(await fs.stat(path.resolve(tempRoot, before.memberImage)).then(() => true, () => false), true);
+    await verifyImage(await document(normal._id));
+  });
+  await check('no_file_profile_edit_preserves_replacement_and_protected_fields', async () => {
+    const before = await document(normal._id); const files = await imageFiles();
+    const form = new FormData(); form.append('memberDesc', 'Upload security verified');
+    assert.equal((await request('/member/update', { jar, form })).status, 200);
+    const after = await document(normal._id); assert.equal(after.memberImage, before.memberImage);
+    assert.deepEqual(protectedValues(after), protectedValues(before)); assert.deepEqual(await imageFiles(), files);
+  });
+  await check('parallel_member_image_replacements_keep_final_database_reference_and_remove_superseded_managed_files', async () => {
+    const before = await document(normal._id); const attempts = writeCount;
+    const forms = [new FormData(), new FormData()];
+    for (const form of forms) form.append('memberImage', new Blob([png], { type: 'image/png' }), 'parallel.png');
+    const results = await Promise.all(forms.map(form => request('/member/update', { jar, form })));
+    for (const response of results) assert.equal(response.status, 200);
+    concurrentMemberWriteAttempts = writeCount - attempts;
+    const after = await document(normal._id);
+    assert.notEqual(after.memberImage, before.memberImage);
+    assert.ok(results.some(response => response.body.memberImage === after.memberImage));
+    assert.deepEqual(protectedValues(after), protectedValues(before));
+    await verifyImage(after);
+    const ids = [...owned.keys()].map(id => new mongoose.Types.ObjectId(id));
+    const references = await Member.find({ _id: { $in: ids } }, { memberImage: 1 }).lean().exec();
+    const root = path.join(tempRoot, 'uploads', 'members');
+    const expected = [...new Set(references.filter(row => row.memberImage).map(row => path.relative(root, path.resolve(tempRoot, row.memberImage))))].sort();
+    assert.deepEqual(await imageFiles(), expected);
+  });
+}
+
 async function clean() {
   const result = { database_records_deleted: 0, own_records_remaining: 0, temporary_files_deleted: 0, temporary_directory_removed: true };
   if (server) {
@@ -730,6 +808,7 @@ async function clean() {
     result: passed && process.exitCode !== 1 ? 'PASS' : 'FAIL',
     passed: outcomes.length, failed: passed ? 0 : 1, failed_stage: failedStage,
     safety_blocks: safetyBlocks, database_write_attempts: writeCount, orphan_uploads_observed: orphanUploadsObserved,
+    concurrent_member_write_attempts: concurrentMemberWriteAttempts,
     real_http: true, real_database: true, application_operations_mocked: false, cleanup,
   });
 })();

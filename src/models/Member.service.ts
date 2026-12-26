@@ -5,6 +5,7 @@ import Errors, { HttpCode, Message } from '../libs/Errors';
 import bcrypt from 'bcryptjs';
 import { shapeIntoMongooseObjectId } from '../libs/config';
 import { Error as MongooseError } from 'mongoose';
+import { ImageWrite, conditionalImageUpdate } from '../libs/utils/upload-lifecycle';
 
 const PROFILE_FIELDS = [
   'memberNick',
@@ -40,7 +41,7 @@ class MemberService {
     this.memberModel = MemberModel;
   }
 
-  public async signup(input: MemberInput): Promise<Member> {
+  public async signup(input: MemberInput, images?: ImageWrite): Promise<Member> {
     const profile = pickProfileFields(input, Message.CREATE_FAILED);
     if (!profile.memberNick || !profile.memberPhone ||
         typeof input.memberPassword !== 'string' || !input.memberPassword) {
@@ -51,6 +52,7 @@ class MemberService {
     const memberPassword = await bcrypt.hash(input.memberPassword, salt);
 
     try {
+      images?.start();
       const result = await this.memberModel.create({
         ...profile,
         memberPassword,
@@ -58,17 +60,20 @@ class MemberService {
         memberStatus: MemberStatus.ACTIVE,
         memberPoints: 0,
       });
+      images?.commit();
       const member = result.toObject() as Member;
 
       delete member.memberPassword;
       return member;
     } catch (err: any) {
       if (err instanceof MongooseError.ValidationError) {
+        images?.reject();
         throw new Errors(HttpCode.BAD_REQUEST, Message.CREATE_FAILED);
       }
       console.error('Error, model:signup', err);
      
       if(err.code === 11000) {
+        images?.reject();
         throw new Errors(
           HttpCode.BAD_REQUEST,
           Message.USED_NICK_PHONE
@@ -165,32 +170,39 @@ class MemberService {
      return result
 
    }
-  public async updateMember(member: Member, input: MemberUpdateInput): Promise<Member> {
+  public async updateMember(member: Member, input: MemberUpdateInput, images?: ImageWrite): Promise<Member> {
     const profile = pickProfileFields(input, Message.UPDATE_FAILED);
     if (Object.keys(profile).length === 0) {
       throw new Errors(HttpCode.BAD_REQUEST, Message.UPDATE_FAILED);
     }
 
     const memberId = shapeIntoMongooseObjectId(member._id);
-    const result = await this.memberModel.findOneAndUpdate(
+    const replacement = images && profile.memberImage;
+    if (!replacement) images?.start();
+    const operation = replacement ? conditionalImageUpdate(this.memberModel, memberId,
+      { $set: profile }, 'memberImage', images, { returnDocument: 'after', runValidators: true }) : this.memberModel.findOneAndUpdate(
       {_id: memberId},
       { $set: profile },
     { returnDocument: "after", runValidators: true },
     )
     .select("-memberPassword")
-    .exec()
-    .catch((err: unknown) => {
+    .exec();
+    const result = await operation.catch((err: unknown) => {
       if (err instanceof MongooseError.ValidationError) {
+        images?.reject();
         throw new Errors(HttpCode.BAD_REQUEST, Message.UPDATE_FAILED);
       }
+      if ((err as { code?: number })?.code === 11000) images?.reject();
       throw err;
     });
      if(!result) {
+    images?.reject();
     throw new Errors(
       HttpCode.NOT_FOUND,
       Message.UPDATE_FAILED
     );
   }
+  images?.commit();
   return result;
   }
 }

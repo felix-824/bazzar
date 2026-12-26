@@ -3,13 +3,14 @@ import Errors, { HttpCode, Message } from '../libs/Errors';
 import { ProductInput, ProductUpdateInput } from '../libs/types/product';
 import ProductService from '../models/Product.service';
 import { Request, Response } from 'express';
+import { imageWrite, finishImages, productFormInput } from '../libs/utils/uploader';
 
 const productController: any = {};
 const productService = new ProductService();
 
 productController.createProduct = async (req: Request, res: Response) => {
   try {
-    const input: ProductInput = req.body;
+    const input = productFormInput(req) as ProductInput;
     console.log('PRODUCT INPUT =>', input);
 
     if (req.files) {
@@ -18,10 +19,12 @@ productController.createProduct = async (req: Request, res: Response) => {
       input.productImages = files.map((file) => file.path.replace(/\\/g, '/'));
     }
 
-    const result = await productService.createProduct(input);
+    const result = await productService.createProduct(input, imageWrite(req));
+    await finishImages(req);
 
     res.status(HttpCode.CREATED).json(result);
   } catch (err) {
+    await finishImages(req);
     if (err instanceof Errors) {
       res.status(err.code).json(err);
     } else {
@@ -77,7 +80,7 @@ productController.getProduct = async (req: Request, res: Response) => {
 productController.updateProduct = async (req: Request, res: Response) => {
   try {
     const productId = req.params.id as string;
-    const input: ProductUpdateInput = req.body;
+    const input: ProductUpdateInput = productFormInput(req);
 
     if (req.files) {
       const files = req.files as Express.Multer.File[];
@@ -88,9 +91,11 @@ productController.updateProduct = async (req: Request, res: Response) => {
     console.log('IdResult', productId);
     console.log('ProductResult', input);
 
-    const result = await productService.updateProduct(productId, input);
+    const result = await productService.updateProduct(productId, input, imageWrite(req));
+    await finishImages(req);
     res.status(HttpCode.OK).json(result);
   } catch (err) {
+    await finishImages(req);
     if (err instanceof Errors) {
       res.status(err.code).json(err);
     } else {

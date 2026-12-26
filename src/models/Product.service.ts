@@ -3,6 +3,8 @@ import Errors, { HttpCode, Message } from '../libs/Errors';
 import { T } from '../libs/types/common';
 import { Product, ProductInput, ProductInquiry, ProductUpdateInput } from '../libs/types/product';
 import ProductModel from '../schema/Product.model';
+import { Error as MongooseError } from 'mongoose';
+import { ImageWrite, conditionalImageUpdate } from '../libs/utils/upload-lifecycle';
 
 class ProductService {
   private readonly productModel;
@@ -11,11 +13,14 @@ class ProductService {
     this.productModel = ProductModel;
   }
 
-  public async createProduct(input: ProductInput): Promise<Product> {
+  public async createProduct(input: ProductInput, images?: ImageWrite): Promise<Product> {
     try {
+      images?.start();
       const result = await this.productModel.create(input);
+      images?.commit();
       return result;
     } catch (err) {
+      if (err instanceof MongooseError.ValidationError || err instanceof MongooseError.CastError || (err as { code?: number })?.code === 11000) images?.reject();
       console.log('Error, createProduct:', err);
       throw new Errors(HttpCode.BAD_REQUEST, Message.CREATE_FAILED);
     }
@@ -119,12 +124,21 @@ class ProductService {
     return result;
   }
 
-  public async updateProduct(productId: string, input: ProductUpdateInput): Promise<Product> {
-    const result = await this.productModel.findByIdAndUpdate(productId, input, { new: true });
+  public async updateProduct(productId: string, input: ProductUpdateInput, images?: ImageWrite): Promise<Product> {
+    const replacement = images && input.productImages;
+    if (!replacement) images?.start();
+    const operation = replacement ? conditionalImageUpdate(this.productModel, productId,
+      { $set: input }, 'productImages', images, { new: true }) : this.productModel.findByIdAndUpdate(productId, input, { new: true });
+    const result = await operation.catch((err: unknown) => {
+      if (err instanceof MongooseError.ValidationError || err instanceof MongooseError.CastError || (err as { code?: number })?.code === 11000) images?.reject();
+      throw err;
+    });
 
     if (!result) {
+      images?.reject();
       throw new Errors(HttpCode.NOT_FOUND, Message.NO_DATA_FOUND);
     }
+    images?.commit();
     return result;
   }
 

@@ -7,7 +7,7 @@
     "start": "ts-node src/server.ts",
     "start:dev": "nodemon --exec ts-node src/server.ts",
     "build": "tsc",
-    "test": "node --require ts-node/register --test tests/member-security.test.cjs tests/auth-security.test.cjs tests/cookie-security.test.cjs"
+    "test": "node --require ts-node/register --test tests/member-security.test.cjs tests/auth-security.test.cjs tests/cookie-security.test.cjs tests/upload-security.test.cjs"
   },
   "keywords": [],
   "author": "",
@@ -38,7 +38,8 @@
     "express-session": "^1.17.3",
     "jsonwebtoken": "^8.5.1",
     "mongoose": "^6.2.9",
-    "multer": "^1.4.5-lts.1",
+    "multer": "2.5.0",
+    "sharp": "0.35.6",
     "uuid": "^8.3.2"
   }
 }

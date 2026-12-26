@@ -126,6 +126,7 @@ test('missing session secret and short production secret fail startup validation
 for (const [name, origin, headers] of [
   ['missing source', null, {}], ['null origin', 'null', { Referer: 'http://localhost:5173/profile' }],
   ['untrusted origin', 'https://evil.example', {}], ['suffix origin', 'http://localhost:5173.evil.example', {}],
+  ['valid hostname suffix spoof', 'http://localhost.evil.example:5173', {}],
   ['same-site untrusted origin', 'http://evil.localhost:5173', { 'Sec-Fetch-Site': 'same-site' }],
   ['cross-site metadata', 'http://localhost:5173', { 'Sec-Fetch-Site': 'cross-site' }],
   ['untrusted origin with trusted referer', 'https://evil.example', { Referer: 'http://localhost:5173/profile' }],

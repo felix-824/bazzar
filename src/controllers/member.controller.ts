@@ -6,6 +6,7 @@ import Errors, { HttpCode, Message } from '../libs/Errors';
 import AuthService from '../models/Auth.service';
 import { authCookieOptions, clearAuthCookie } from '../libs/security';
 import { MemberType } from '../libs/enums/member.enum';
+import { imageWrite, finishImages } from '../libs/utils/uploader';
 
 const memberService = new MemberService();
 const authService = new AuthService();
@@ -24,7 +25,8 @@ memberController.signup = async (req: Request, res: Response) => {
     if (req.file) {
       input.memberImage = req.file.path.replace(/\\/g, "/");
     }
-    const result: Member = await memberService.signup(input);
+    const result: Member = await memberService.signup(input, imageWrite(req));
+    await finishImages(req);
     const token = await authService.createToken(result);
 
     res.cookie('accessToken', token, authCookieOptions());
@@ -34,6 +36,7 @@ memberController.signup = async (req: Request, res: Response) => {
      
     });
   } catch (err) {
+    await finishImages(req);
     console.log('Error, signup:', err);
 
     if (err instanceof Errors) {
@@ -110,12 +113,14 @@ memberController.updateMember = async (req: ExtendedRequest, res: Response) => {
   if(req.file){
    input.memberImage = req.file.path.replace(/\\/g, "/");
   }
-  const result = await memberService.updateMember(member, input);
+  const result = await memberService.updateMember(member, input, imageWrite(req));
+  await finishImages(req);
 
   console.log("updateMember result:", result);
 
   res.status(HttpCode.OK).json(result);
   }catch(err) {
+    await finishImages(req);
     if (err instanceof Errors){
       res.status(err.code).json(err)
     } else {
