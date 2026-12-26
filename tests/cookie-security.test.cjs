@@ -68,6 +68,10 @@ async function localApp(t, config = dev()) {
     req.session.save(err => err ? res.sendStatus(500) : res.sendStatus(204));
   });
   app.post('/accepted', (req, res) => { state.accepted++; res.json({ accepted: true }); });
+  app.post('/_fixture/parser', (req, res) => {
+    state.accepted++;
+    res.json({ body: req.body, query: req.query });
+  });
   app.get('/safe', (req, res) => res.json({ safe: true }));
   app.use('/admin', routerAdmin);
   app.use('/', router);
@@ -153,6 +157,78 @@ test('trusted frontend origin and trusted Referer fallback work, safe GET needs 
   assert.equal((await request(target, '/accepted', { origin: null, headers: { Referer: 'http://localhost:3001/admin' } })).status, 200);
   assert.equal((await request(target, '/safe', { origin: null, method: 'GET' })).status, 200);
   assert.equal(target.state.accepted, 2);
+});
+
+test('Express upgrade preserves JSON customer fields and shallow nested EJS form parsing', async t => {
+  const target = await localApp(t);
+  const fields = { memberNick: 'compat-user', memberPhone: '01012345678', memberAddress: 'Test address' };
+  const json = await request(target, '/_fixture/parser', { body: JSON.stringify(fields) });
+  assert.equal(json.status, 200);
+  assert.deepEqual(JSON.parse(json.text).body, fields);
+  const form = await request(target, '/_fixture/parser', {
+    body: 'productName=Apple&productPrice=12&filter[status]=ACTIVE',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+  });
+  assert.equal(form.status, 200);
+  assert.deepEqual(JSON.parse(form.text).body, { productName: 'Apple', productPrice: '12', filter: { status: 'ACTIVE' } });
+  assert.equal(target.state.accepted, 2);
+});
+
+test('upgraded query parser preserves repeated arrays above 20 and indexed arrays through index 999', async t => {
+  const target = await localApp(t);
+  const values = Array.from({ length: 25 }, (_, i) => String(i));
+  const params = new URLSearchParams(values.map(value => ['tag', value]));
+  params.set('indexed[999]', 'last');
+  const response = await request(target, `/_fixture/parser?${params}`);
+  assert.equal(response.status, 200);
+  const { query } = JSON.parse(response.text);
+  assert.deepEqual(query.tag, values);
+  assert.deepEqual(query.indexed, ['last']);
+});
+
+test('upgraded URL-encoded parser rejects nesting beyond depth 32 before route or session writes', async t => {
+  const target = await localApp(t);
+  const response = await request(target, '/_fixture/parser', {
+    body: `field${'[nested]'.repeat(33)}=value`,
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+  });
+  assert.equal(response.status, 400);
+  assert.equal(target.state.accepted, 0);
+  assert.equal(response.cookies.length, 0);
+  const sessions = await new Promise((resolve, reject) => target.store.all((err, sessions) => err ? reject(err) : resolve(sessions)));
+  assert.equal(Object.keys(sessions).length, 0);
+});
+
+for (const format of ['JSON', 'URL-encoded']) {
+  test(`Express upgrade retains default 100 KiB ${format} request limit`, async t => {
+    const target = await localApp(t);
+    const value = 'x'.repeat(101 * 1024);
+    const response = await request(target, '/_fixture/parser', format === 'JSON'
+      ? { body: JSON.stringify({ value }) }
+      : { body: `value=${value}`, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
+    assert.equal(response.status, 413);
+    assert.equal(target.state.accepted, 0);
+    assert.equal(response.cookies.length, 0);
+  });
+}
+
+test('malformed JSON and excessive form parameters fail before business handlers', async t => {
+  const target = await localApp(t);
+  assert.equal((await request(target, '/_fixture/parser', { body: '{' })).status, 400);
+  const response = await request(target, '/_fixture/parser', {
+    body: Array.from({ length: 1001 }, (_, i) => `p${i}=x`).join('&'),
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+  });
+  assert.equal(response.status, 413);
+  assert.equal(target.state.accepted, 0);
+});
+
+test('CSRF rejection precedes upgraded body-parser errors', async t => {
+  const target = await localApp(t);
+  const response = await request(target, '/_fixture/parser', { origin: 'http://localhost.evil.example:5173', body: '{' });
+  assert.equal(response.status, 403);
+  assert.equal(target.state.accepted, 0);
+  assert.equal(response.cookies.length, 0);
 });
 
 for (const type of ['JSON','form','multipart']) {
