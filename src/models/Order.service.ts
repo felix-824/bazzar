@@ -12,6 +12,7 @@ import type { Member } from '../libs/types/member';
 import { orderTransaction } from '../libs/order-transaction';
 
 const readyStores = new WeakMap<object, object>();
+export const orderStoreReady = () => OrderModel.db.readyState === 1 && Boolean(OrderModel.db.db) && readyStores.get(OrderModel) === OrderModel.db.db;
 export async function initializeOrderStore(): Promise<void> {
   readyStores.delete(OrderModel);
   if (OrderModel.db.readyState !== 1 || !OrderModel.db.db) throw new Error('Order store unavailable');

@@ -5,6 +5,7 @@ import { JwtIdentity } from '../libs/types/auth';
 import { authDeadline, AUTH_COMMAND_MS } from '../libs/auth-deadline';
 
 const initialized = new WeakMap<object, object>();
+export const revocationStoreReady = () => RevokedToken.db.readyState === 1 && Boolean(RevokedToken.db.db) && initialized.get(RevokedToken) === RevokedToken.db.db;
 export const hashJti = (jti: string) => createHash('sha256').update(jti).digest('hex');
 
 export function verifyRevocationIndexes(indexes: any[]): void {

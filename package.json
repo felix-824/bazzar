@@ -2,12 +2,13 @@
   "name": "bazzar",
   "version": "1.0.0",
   "description": "This is  Bazzar Grocery Market project backend",
-  "main": "src/server.ts",
+  "main": "dist/server.js",
   "scripts": {
     "start": "ts-node src/server.ts",
+    "start:prod": "node dist/server.js",
     "start:dev": "nodemon --exec ts-node src/server.ts",
-    "build": "tsc",
-    "test": "node --require ts-node/register --test tests/member-security.test.cjs tests/auth-security.test.cjs tests/cookie-security.test.cjs tests/upload-security.test.cjs tests/jwt-revocation.test.cjs tests/auth-timeout.test.cjs tests/order-security.test.cjs"
+    "build": "node scripts/build.cjs",
+    "test": "node --require ts-node/register --test tests/member-security.test.cjs tests/auth-security.test.cjs tests/cookie-security.test.cjs tests/upload-security.test.cjs tests/jwt-revocation.test.cjs tests/auth-timeout.test.cjs tests/order-security.test.cjs tests/production-config.test.cjs"
   },
   "keywords": [],
   "author": "",

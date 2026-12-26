@@ -9,6 +9,10 @@ import path from "path";
 import { getSecurityConfig, installRequestSecurity, secureSession, validateSessionSecret } from './libs/security';
 import { serveUploadedImages } from './libs/utils/uploader';
 import { DATABASE_TIMEOUTS } from './libs/auth-deadline';
+import mongoose from 'mongoose';
+import { installHealth } from './libs/health';
+import { revocationStoreReady } from './models/TokenRevocation.service';
+import { orderStoreReady } from './models/Order.service';
 
 
 
@@ -20,11 +24,31 @@ installRequestSecurity(app, security);
 // Validate before constructing the database-backed store.
 validateSessionSecret(process.env.SESSION_SECRET, security);
 
+let sessionConnected = false;
+let sessionResolve: () => void, sessionReject: (error: Error) => void;
+export const sessionStoreReady = new Promise<void>((resolve, reject) => { sessionResolve = resolve; sessionReject = reject; });
+void sessionStoreReady.catch(() => undefined);
+const sessionTimer = setTimeout(() => sessionReject(new Error('Session initialization unavailable')), 20000);
 const store = new MongoDBStore({
     uri: String(process.env.MONGO_URL),
-    collection: "session",
+    collection: process.env.SESSION_COLLECTION || 'session',
     connectionOptions: { ...DATABASE_TIMEOUTS },
+}, error => {
+    clearTimeout(sessionTimer);
+    if (error) sessionReject(new Error('Session initialization unavailable'));
+    else { sessionConnected = true; sessionResolve(); }
 });
+store.on('error', () => console.error('Session store operation unavailable'));
+app.locals.startupReady = false;
+installHealth(app, async () => {
+    if (!app.locals.startupReady || !sessionConnected || !revocationStoreReady() || !orderStoreReady()) return false;
+    await Promise.all([
+        mongoose.connection.db.command({ ping: 1, maxTimeMS: 1000 }),
+        store.client.db().command({ ping: 1, maxTimeMS: 1000 }),
+    ]);
+    return true;
+});
+export { store as sessionStore };
 
 
 
