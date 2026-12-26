@@ -33,11 +33,13 @@ No Nginx, PM2 or GymFlow deployment is modified by these code changes.
 Admin login regenerates the session ID before storing the authenticated member, then awaits save.
 Logout awaits destruction and clears matching cookie attributes. Store errors return a generic failure.
 Stores implementing touch use resave=false. The existing connect-mongodb-session implementation has no touch;
-it retains resave=true so store expiry behavior is preserved. Session store connection details are unchanged.
+it retains resave=true so store expiry behavior is preserved. Session collection/URI behavior is unchanged.
+Phase 03.5 applies explicit finite connection/selection/pool/socket limits and disables automatic driver retries
+on both the Mongoose connection and the separate session-store client. See jwt-revocation.md for values and tradeoffs.
 
-JWT logout clears the browser cookie; it does not invalidate a copied token. Existing tokens remain subject to
-signature, expiry and current database status checks. Consider a reviewed jti/TTL revocation list for per-token
-logout and an account authVersion for password changes/logout-all. Neither architecture is introduced here.
+Phase 03.5 adds persistent current-token JWT revocation before successful logout, plus trusted server-side
+authVersion invalidation. Legacy JWTs require reauthentication. See jwt-revocation.md for indexes, failure
+behavior, account-status/version invariants and deployment requirements. Cookie clearing alone does not prove revocation.
 
 ## Validation
 

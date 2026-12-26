@@ -38,6 +38,7 @@ const memberSchema = new Schema(
       type: Number,
       default: 0,
     },
+    authVersion: { type: Number, default: 0, select: false, min: 0, validate: Number.isSafeInteger },
 
     memberAddress: {
       type: String,
@@ -47,7 +48,7 @@ const memberSchema = new Schema(
       type: String,
     },
   },
-  { timestamps: true },
+  { timestamps: true, bufferCommands: false },
 );
 
 memberSchema.index({ memberNick: 1 }, { unique: true });

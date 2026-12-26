@@ -10,6 +10,7 @@ export interface Member {
     memberPassword?: string;
     memberImage?: string;
     memberPoints: number;
+    authVersion?: number; // Internal only; never accepted from public input or returned in API DTOs.
     memberAddress?: string;
     memberDesc?: string;
     createdAt: Date;

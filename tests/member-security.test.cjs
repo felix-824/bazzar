@@ -48,6 +48,7 @@ const forbiddenFields = {
   memberStatus: 'BLOCK',
   memberPoints: 100,
   memberPassword: 'unhashed-replacement',
+  authVersion: 999,
   _id: OTHER_ID,
   id: OTHER_ID,
   memberId: OTHER_ID,
@@ -100,7 +101,7 @@ function mockUpdate(t, existing = fixture()) {
     assert.deepEqual(options, { returnDocument: 'after', runValidators: true });
     return {
       select(projection) {
-        assert.equal(projection, '-memberPassword');
+        assert.equal(projection, '-memberPassword -authVersion');
         return { exec: async () => ({ ...existing, ...update.$set }) };
       },
     };
@@ -115,8 +116,8 @@ function mockLogin(t, member, passwordHash) {
   });
   t.mock.method(MemberModel, 'findById', (id, projection) => {
     assert.equal(String(id), MEMBER_ID);
-    assert.deepEqual(projection, { memberPassword: 0 });
-    return { lean: () => ({ exec: async () => ({ ...member }) }) };
+    assert.equal(projection, undefined);
+    return { select() { return this; }, read() { return this; }, readConcern() { return this; }, maxTimeMS() { return this; }, lean: () => ({ exec: async () => ({ ...member }) }) };
   });
 }
 
@@ -140,7 +141,7 @@ test('normal signup hashes the password and forces USER / ACTIVE / zero points',
   const saved = create.mock.calls[0].arguments[0];
 
   assert.deepEqual(Object.keys(saved).sort(), [
-    'memberNick', 'memberPhone', 'memberPassword', 'memberType', 'memberStatus', 'memberPoints',
+    'memberNick', 'memberPhone', 'memberPassword', 'memberType', 'memberStatus', 'memberPoints', 'authVersion',
   ].sort());
   assert.equal(saved.memberType, 'USER');
   assert.equal(saved.memberStatus, 'ACTIVE');
@@ -159,7 +160,7 @@ test('signup drops unauthorized fields even when called directly, preserving opt
   const { memberPassword, ...withoutPassword } = saved;
 
   assert.deepEqual(withoutPassword, {
-    ...normalProfile, memberType: 'USER', memberStatus: 'ACTIVE', memberPoints: 0,
+    ...normalProfile, memberType: 'USER', memberStatus: 'ACTIVE', memberPoints: 0, authVersion: 0,
   });
   assert.equal(await bcrypt.compare(PASSWORD, memberPassword), true);
   assert.equal(member.memberType, 'USER');
@@ -281,7 +282,7 @@ for (const operation of ['signup', 'updateMember']) {
           assert.equal(options.runValidators, true);
           return {
             select(projection) {
-              assert.equal(projection, '-memberPassword');
+              assert.equal(projection, '-memberPassword -authVersion');
               return { exec: async () => { throw error; } };
             },
           };
@@ -503,8 +504,8 @@ test('profile authentication rejects missing credentials before upload or update
 test('administrator product and order mutations retain guards and service delegation', async (t) => {
   t.mock.method(MemberModel, 'findById', (id, projection) => {
     assert.equal(String(id), MEMBER_ID);
-    assert.deepEqual(projection, { memberPassword: 0 });
-    return { lean: () => ({ exec: async () => fixture({ memberType: 'ADMIN' }) }) };
+    assert.equal(projection, undefined);
+    return { select() { return this; }, read() { return this; }, readConcern() { return this; }, maxTimeMS() { return this; }, lean: () => ({ exec: async () => fixture({ memberType: 'ADMIN' }) }) };
   });
   const create = t.mock.method(ProductService.prototype, 'createProduct', async () => ({}));
   const update = t.mock.method(ProductService.prototype, 'updateProduct', async () => ({}));

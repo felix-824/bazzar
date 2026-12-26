@@ -7,6 +7,7 @@ import AuthService from '../models/Auth.service';
 import { authCookieOptions, clearAuthCookie } from '../libs/security';
 import { MemberType } from '../libs/enums/member.enum';
 import { imageWrite, finishImages } from '../libs/utils/uploader';
+import { authDeadline } from '../libs/auth-deadline';
 
 const memberService = new MemberService();
 const authService = new AuthService();
@@ -51,12 +52,15 @@ memberController.login = async (req: Request, res: Response) => {
   try {
   
     const input: LoginInput = req.body;
-    const result: Member = await memberService.login(input);
-
-    const token = await authService.createToken(result);
+    const { result, token } = await authDeadline.run(async () => {
+      const result: Member = await memberService.login(input);
+      const token = await authService.createToken(result);
+      return { result, token };
+    });
 
     res.cookie('accessToken', token, authCookieOptions());
-    res.status(HttpCode.OK).json({ member: result });
+    const { authVersion: _authVersion, ...publicMember } = result;
+    res.status(HttpCode.OK).json({ member: publicMember });
   } catch (err) {
 
     if (err instanceof Errors) {
@@ -69,12 +73,18 @@ memberController.login = async (req: Request, res: Response) => {
 
 memberController.logout = async (req: Request, res: Response) => {
   try {
+    await authDeadline.run(async () => {
+      const identity = authService.readIdentity(req.cookies?.accessToken);
+      const member = await memberService.getActiveMember(identity._id);
+      authService.assertCurrentVersion(identity, member);
+      await authService.revoke(identity);
+    });
     clearAuthCookie(res);
     res.status(HttpCode.OK).json({
       logout: true,
     });
   } catch (err) {
-    console.log('Error, logout', err);
+    clearAuthCookie(res);
 
     if (err instanceof Errors) {
       res.status(err.code).json(err);
@@ -140,8 +150,14 @@ memberController.verifyAuth = async (req: ExtendedRequest, res: Response, next: 
     if (!token) {
       throw new Errors(HttpCode.UNAUTHORIZED, Message.NOT_AUTHENTICATED);
     }
-    const identity = await authService.checkAuth(token);
-    req.member = await memberService.getActiveMember(identity._id);
+    const member = await authDeadline.run(async () => {
+      const identity = await authService.checkAuth(token);
+      const current = await memberService.getActiveMember(identity._id);
+      authService.assertCurrentVersion(identity, current);
+      return current;
+    });
+    delete member.authVersion;
+    req.member = member;
     next();
   } catch (err) {
     if (err instanceof Errors) {

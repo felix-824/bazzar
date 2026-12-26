@@ -3,10 +3,13 @@ dotenv.config();
 
 import mongoose from "mongoose";
 import app from "./app";
+import { initializeRevocationStore } from './models/TokenRevocation.service';
+import { DATABASE_TIMEOUTS } from './libs/auth-deadline';
 
 mongoose
-  .connect(process.env.MONGO_URL as string)
-  .then(() => {
+  .connect(process.env.MONGO_URL as string, { ...DATABASE_TIMEOUTS, bufferCommands: false })
+  .then(async () => {
+    await initializeRevocationStore();
     console.log("MongoDb connection succeed");
     const PORT = process.env.PORT ?? 3001;
 
@@ -15,7 +18,8 @@ mongoose
     console.log(`Bazzar server is running on port ${PORT}`);
   });
 })
-.catch((err) => {
-    console.log("ERROR on connection MongoDB", err);
+.catch(() => {
+    console.error('Database or token revocation initialization failed');
+    process.exit(1);
 });
 

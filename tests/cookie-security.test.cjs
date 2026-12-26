@@ -17,6 +17,7 @@ mongoose.set('bufferCommands', false);
 process.env.SECRET_TOKEN = crypto.randomBytes(32).toString('hex');
 const security = require('../src/libs/security');
 const MemberService = require('../src/models/Member.service').default;
+const Revocations = require('../src/models/TokenRevocation.service').default;
 const ProductService = require('../src/models/Product.service').default;
 const OrderService = require('../src/models/Order.service').default;
 const memberController = require('../src/controllers/member.controller').default;
@@ -29,6 +30,8 @@ const secret = crypto.randomBytes(32).toString('hex');
 const fixture = { _id: '640000000000000000000001', memberType: 'ADMIN', memberStatus: 'ACTIVE', memberNick: 'mock-admin', memberPoints: 0 };
 
 beforeEach(t => {
+  t.mock.method(Revocations.prototype, 'isRevoked', async () => false);
+  t.mock.method(Revocations.prototype, 'revoke', async () => {});
   const keys = ['NODE_ENV','PUBLIC_ORIGIN','FRONTEND_ORIGIN','TRUST_PROXY'];
   const original = Object.fromEntries(keys.map(key => [key, process.env[key]]));
   for (const key of keys) delete process.env[key];

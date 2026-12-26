@@ -6,6 +6,8 @@ import bcrypt from 'bcryptjs';
 import { shapeIntoMongooseObjectId } from '../libs/config';
 import { Error as MongooseError } from 'mongoose';
 import { ImageWrite, conditionalImageUpdate } from '../libs/utils/upload-lifecycle';
+import { memberAuthVersion } from '../libs/types/auth';
+import { authDeadline, AUTH_COMMAND_MS } from '../libs/auth-deadline';
 
 const PROFILE_FIELDS = [
   'memberNick',
@@ -53,17 +55,19 @@ class MemberService {
 
     try {
       images?.start();
-      const result = await this.memberModel.create({
+      const result = await authDeadline.database(() => this.memberModel.create({
         ...profile,
         memberPassword,
         memberType: MemberType.USER,
         memberStatus: MemberStatus.ACTIVE,
         memberPoints: 0,
-      });
+        authVersion: 0,
+      }));
       images?.commit();
       const member = result.toObject() as Member;
 
       delete member.memberPassword;
+      delete member.authVersion;
       return member;
     } catch (err: any) {
       if (err instanceof MongooseError.ValidationError) {
@@ -88,12 +92,13 @@ class MemberService {
   }
 
   public async login(input: LoginInput): Promise<Member> {
+    return authDeadline.run(async () => {
      if (!input || typeof input.memberNick !== 'string' || !input.memberNick ||
          typeof input.memberPassword !== 'string' || !input.memberPassword) {
        throw new Errors(HttpCode.UNAUTHORIZED, Message.NOT_AUTHENTICATED);
      }
 
-     const member = await this.memberModel.findOne({
+     const member = await authDeadline.database(() => this.memberModel.findOne({
       //filter=Kimni qidirish kerakligini bildiradi;
        memberNick: input.memberNick,                 
        memberStatus: {$ne: MemberStatus.DELETE}
@@ -104,9 +109,9 @@ class MemberService {
       memberNick: 1,
       memberPassword: 1,
       memberStatus: 1
-    } 
+    }, { maxTimeMS: AUTH_COMMAND_MS }
     )
-    .exec();
+    .exec());
      if(!member) {
       throw new Errors(
          HttpCode.NOT_FOUND,
@@ -132,14 +137,16 @@ class MemberService {
       throw new Errors( HttpCode.UNAUTHORIZED, Message.WRONG_PASSWORD);
      }
      return this.getActiveMember(String(member._id));
+    });
   }
 
   public async getActiveMember(memberId: string): Promise<Member> {
     if (typeof memberId !== 'string' || !/^[a-f\d]{24}$/i.test(memberId)) {
       throw new Errors(HttpCode.UNAUTHORIZED, Message.NOT_AUTHENTICATED);
     }
-    const result = await this.memberModel
-      .findById(memberId, { memberPassword: 0 }).lean().exec();
+    const result = await authDeadline.database(() => this.memberModel
+      .findById(memberId).select('+authVersion -memberPassword')
+      .read('primary').readConcern('linearizable').maxTimeMS(AUTH_COMMAND_MS).lean().exec());
     if (result?.memberStatus === MemberStatus.BLOCK) {
       throw new Errors(HttpCode.FORBIDDEN, Message.BLOCKED_USER);
     }
@@ -157,7 +164,7 @@ class MemberService {
       memberStatus: MemberStatus.ACTIVE
      },
      {
-       memberPassword: 0
+       memberPassword: 0, authVersion: 0
      }
     ) 
      .exec();
@@ -185,7 +192,7 @@ class MemberService {
       { $set: profile },
     { returnDocument: "after", runValidators: true },
     )
-    .select("-memberPassword")
+    .select("-memberPassword -authVersion")
     .exec();
     const result = await operation.catch((err: unknown) => {
       if (err instanceof MongooseError.ValidationError) {
@@ -204,6 +211,26 @@ class MemberService {
   }
   images?.commit();
   return result;
+  }
+
+  // Trusted server-side operations only; no public logout-all or account-management route.
+  public async invalidateJwtTokens(memberId: string): Promise<number> {
+    return this.bumpAuthVersion(memberId);
+  }
+  public async setMemberStatus(memberId: string, status: MemberStatus): Promise<number> {
+    if (!Object.values(MemberStatus).includes(status)) throw new Errors(HttpCode.BAD_REQUEST, Message.UPDATE_FAILED);
+    return this.bumpAuthVersion(memberId, status);
+  }
+  private async bumpAuthVersion(memberId: string, status?: MemberStatus): Promise<number> {
+    if (typeof memberId !== 'string' || !/^[a-f\d]{24}$/i.test(memberId)) throw new Errors(HttpCode.BAD_REQUEST, Message.UPDATE_FAILED);
+    const result = await authDeadline.database(() => this.memberModel.findOneAndUpdate({ _id: memberId, $or: [
+      { authVersion: { $exists: false } }, { authVersion: { $type: 'number', $gte: 0, $lt: Number.MAX_SAFE_INTEGER } },
+    ] }, { $inc: { authVersion: 1 }, ...(status ? { $set: { memberStatus: status } } : {}) },
+    { new: true, writeConcern: { w: 'majority', wtimeout: AUTH_COMMAND_MS }, maxTimeMS: AUTH_COMMAND_MS })
+      .select('+authVersion -memberPassword').exec());
+    if (!result) throw new Errors(HttpCode.NOT_FOUND, Message.NO_DATA_FOUND);
+    if (result.authVersion === undefined) throw new Error('Authentication version acknowledgement unavailable');
+    return memberAuthVersion(result.authVersion);
   }
 }
 

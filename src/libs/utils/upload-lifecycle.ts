@@ -115,7 +115,7 @@ export async function conditionalImageUpdate(model: mongoose.Model<any>, id: unk
     // Majority acknowledgement precedes reference checks. Unknown write errors are never retried here.
     const result = await model.findOneAndUpdate(filter, update, {
       ...options, writeConcern: { w: 'majority', wtimeout: 10000 },
-    }).select('-memberPassword').exec();
+    }).select('-memberPassword -authVersion').exec();
     if (result) {
       images.commit(Array.isArray(previous) ? previous : typeof previous === 'string' ? [previous] : []);
       return result;

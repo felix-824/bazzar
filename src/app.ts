@@ -8,6 +8,7 @@ import routerAdmin from "./router-admin";
 import path from "path";
 import { getSecurityConfig, installRequestSecurity, secureSession, validateSessionSecret } from './libs/security';
 import { serveUploadedImages } from './libs/utils/uploader';
+import { DATABASE_TIMEOUTS } from './libs/auth-deadline';
 
 
 
@@ -22,6 +23,7 @@ validateSessionSecret(process.env.SESSION_SECRET, security);
 const store = new MongoDBStore({
     uri: String(process.env.MONGO_URL),
     collection: "session",
+    connectionOptions: { ...DATABASE_TIMEOUTS },
 });
 
 

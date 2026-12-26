@@ -9,6 +9,7 @@ const dotenv = require('dotenv');
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const { spawn } = require('node:child_process');
 
 // Application logs can contain documents or driver errors. Emit only controlled summaries.
 for (const method of ['log', 'error', 'warn', 'debug', 'info']) console[method] = () => {};
@@ -31,6 +32,12 @@ let authVerified = false;
 let tempRoot;
 let server;
 let Member;
+let Revoked;
+let revocationBaseline = 0;
+let envTestFile;
+const ownedTokenHashes = new Set();
+let faultHash;
+let realRevocationWriteFaults = 0;
 let base;
 let baselineCount;
 let writeCount = 0;
@@ -40,6 +47,7 @@ let cleanup;
 let concurrentMemberWriteAttempts = 0;
 let sessionStore;
 let fixtureSessionId;
+let cleanupStage = 'not_started';
 const fixtureKey = crypto.randomBytes(32).toString('hex');
 
 function databaseGuard() {
@@ -61,6 +69,7 @@ function installWriteGuards() {
       assert.equal(document.memberType, 'USER');
       assert.equal(document.memberStatus, 'ACTIVE');
       assert.equal(document.memberPoints, 0);
+      assert.equal(document.authVersion, 0);
       assert.notEqual(String(document._id), String(injectedId));
     } catch (error) { safetyBlocks++; throw error; }
     owned.set(String(document._id), document.memberPhone);
@@ -73,7 +82,15 @@ function installWriteGuards() {
       databaseGuard();
       assert.equal(owned.has(String(filter._id)), true);
       assert.notEqual(options.upsert, true);
-      const protectedKeys = new Set(['memberType', 'memberStatus', 'memberPoints', 'memberPassword', '_id']);
+      const versionChange = changes.$inc?.authVersion === 1 && Object.keys(changes.$inc).length === 1 && Array.isArray(filter.$or);
+      if (versionChange) {
+        assert.equal(options.writeConcern.w, 'majority');
+        for (const key of Object.keys(changes.$set || {})) assert.ok(['memberStatus','updatedAt'].includes(key));
+        if (changes.$set?.memberStatus) assert.ok(['ACTIVE','BLOCK','DELETE'].includes(changes.$set.memberStatus));
+        for (const key of Object.keys(changes)) assert.ok(['$inc','$set','$setOnInsert'].includes(key));
+        writeCount++; return update(filter, changes, options, ...args);
+      }
+      const protectedKeys = new Set(['memberType', 'memberStatus', 'memberPoints', 'memberPassword', 'authVersion', '_id']);
       for (const [operator, fields] of Object.entries(changes)) {
         assert.equal(['$set', '$setOnInsert'].includes(operator), true);
         for (const key of Object.keys(fields)) assert.equal(protectedKeys.has(key), false);
@@ -81,6 +98,21 @@ function installWriteGuards() {
     } catch (error) { safetyBlocks++; throw error; }
     writeCount++;
     return update(filter, changes, options, ...args);
+  };
+  const revoke = Revoked.collection.updateOne.bind(Revoked.collection);
+  Revoked.collection.updateOne = (filter, changes, options, ...args) => {
+    databaseGuard(); const record = changes.$setOnInsert;
+    assert.ok(ownedTokenHashes.has(filter.jtiHash)); assert.equal(record.jtiHash, filter.jtiHash);
+    assert.ok(owned.has(String(record.memberId))); assert.ok(record.expiresAt instanceof Date);
+    assert.equal(options.upsert, true); assert.equal(options.writeConcern.w, 'majority');
+    assert.deepEqual(Object.keys(changes), ['$setOnInsert']);
+    for (const key of Object.keys(record)) assert.ok(['jtiHash','memberId','expiresAt','__v','_id'].includes(key));
+    if (filter.jtiHash === faultHash) {
+      // Real server error, not a fabricated DB result. Only this run's owned token is affected.
+      realRevocationWriteFaults++;
+      return revoke(filter, changes, { ...options, writeConcern: { w: `bazzar_test_unknown_${run}`, wtimeout: 5000 } }, ...args);
+    }
+    return revoke(filter, changes, options, ...args);
   };
 }
 
@@ -109,6 +141,11 @@ async function request(route, { json, form, jar, method = 'POST', origin = 'http
     if (cookie.startsWith('connect.sid=')) jar.session = /Max-Age=0(?:;|$)/i.test(cookie) ? '' : cookie.split(';')[0];
     if (!cookie.startsWith('accessToken=')) continue;
     jar.value = /Max-Age=0(?:;|$)/i.test(cookie) ? '' : cookie.split(';')[0];
+    if (jar.value) {
+      const claims = jwt.verify(decodeURIComponent(jar.value.slice('accessToken='.length)), process.env.SECRET_TOKEN, { algorithms: ['HS256'] });
+      assert.ok(owned.has(String(claims._id))); assert.match(claims.jti, /^[a-f0-9]{64}$/);
+      ownedTokenHashes.add(crypto.createHash('sha256').update(claims.jti).digest('hex'));
+    }
   }
   const text = await response.text();
   const body = text && response.headers.get('content-type')?.includes('application/json') ? JSON.parse(text) : undefined;
@@ -118,7 +155,8 @@ async function request(route, { json, form, jar, method = 'POST', origin = 'http
 async function connectTestDatabase(uri) {
   authVerified = false;
   await mongoose.connect(uri, {
-    autoCreate: false, autoIndex: false, serverSelectionTimeoutMS:15000, connectTimeoutMS:10000,
+    ...require('../src/libs/auth-deadline').DATABASE_TIMEOUTS,
+    autoCreate: false, autoIndex: false, bufferCommands: false,
   });
   assert.equal(mongoose.connection.name, DATABASE);
   assert.equal(mongoose.connection.db.databaseName, DATABASE);
@@ -128,6 +166,7 @@ async function connectTestDatabase(uri) {
   assert.equal(auth.authenticatedUserRoles.every(role => role.db === DATABASE && role.role === 'readWrite'), true);
   authVerified = true;
   databaseGuard();
+  if (Revoked) await require('../src/models/TokenRevocation.service').initializeRevocationStore(Revoked);
 }
 
 async function setTestStatus(id, status) {
@@ -135,11 +174,7 @@ async function setTestStatus(id, status) {
   assert.equal(owned.has(String(id)), true);
   assert.equal(['ACTIVE','BLOCK','DELETE'].includes(status), true);
   // Trusted test setup changes only this run's account status, never a database role.
-  const result = await Member.collection.updateOne(
-    { _id: id, memberPhone: owned.get(String(id)) }, { $set: { memberStatus: status } },
-  );
-  writeCount++;
-  assert.equal(result.matchedCount, 1);
+  await new (require('../src/models/Member.service').default)().setMemberStatus(String(id), status);
   assert.equal((await document(id)).memberStatus, status);
 }
 
@@ -156,7 +191,7 @@ async function verifySessionCleared() {
 const snapshot = (value) => JSON.parse(JSON.stringify(value));
 async function document(id) {
   databaseGuard();
-  const value = await Member.findById(id).lean().exec();
+  const value = await Member.findById(id).select('+authVersion').lean().exec();
   assert.ok(value);
   return value;
 }
@@ -165,6 +200,7 @@ function protectedValues(value) {
   return snapshot({
     _id: value._id, memberType: value.memberType, memberStatus: value.memberStatus,
     memberPoints: value.memberPoints, memberPassword: value.memberPassword, createdAt: value.createdAt,
+    authVersion: value.authVersion,
   });
 }
 
@@ -210,6 +246,7 @@ async function main() {
   const option = process.argv.indexOf('--env-test');
   assert.ok(option >= 0 && process.argv[option + 1]);
   const configFile = path.resolve(process.argv[option + 1]);
+  envTestFile = configFile;
   assert.equal(path.basename(configFile), '.env.test');
   const config = dotenv.parse(await fs.readFile(configFile)); // No dotenv.config(), .env, or environment fallback.
   assert.ok(config.MONGO_TEST);
@@ -243,6 +280,16 @@ async function main() {
   const session = require('express-session');
   const security = require('../src/libs/security');
   Member = require('../src/schema/Member.model').default;
+  Revoked = require('../src/schema/RevokedToken.model').default;
+  databaseGuard();
+  const exists = await mongoose.connection.db.listCollections({ name: 'jwt_revocations' }, { nameOnly: true }).hasNext();
+  if (exists) {
+    const indexes = await Revoked.collection.indexes();
+    try { require('../src/models/TokenRevocation.service').verifyRevocationIndexes(indexes); }
+    catch { assert.equal(await Revoked.countDocuments({}), 0, 'Refuse TTL/index changes on a nonempty existing test collection'); }
+  }
+  databaseGuard(); await require('../src/models/TokenRevocation.service').initializeRevocationStore(Revoked);
+  revocationBaseline = await Revoked.countDocuments({});
   const router = require('../src/router').default;
   const routerAdmin = require('../src/router-admin').default;
   const adminController = require('../src/controllers/admin.controller').default;
@@ -269,6 +316,11 @@ async function main() {
   });
   app.get('/_smoke/admin-authorized', adminController.verifyAdminSession, (req, res) => res.json({ authorized: true }));
   app.get('/_smoke/customer-authorized', memberController.verifyAuth, (req, res) => res.json(req.member));
+  app.post('/_smoke/invalidate-jwt', async (req, res) => {
+    if (!owned.has(req.body.id)) return res.sendStatus(400);
+    try { databaseGuard(); await new (require('../src/models/Member.service').default)().invalidateJwtTokens(req.body.id); res.sendStatus(204); }
+    catch { res.status(500).json({ code: 500, Message: 'Something went wrong!' }); }
+  });
   app.use('/uploads', require('../src/libs/utils/uploader').serveUploadedImages());
   app.use('/admin', routerAdmin);
   app.use('/', router);
@@ -320,7 +372,7 @@ async function main() {
     const nick = `${prefix}-protected`;
     const response = await request('/member/signup', { json: {
       memberNick: nick, memberPhone: `${nick}-phone`, memberPassword: password,
-      memberType: 'ADMIN', memberStatus: 'BLOCK', memberPoints: 100, _id: String(injectedId),
+      memberType: 'ADMIN', memberStatus: 'BLOCK', memberPoints: 100, authVersion: 999, _id: String(injectedId),
       createdAt: '2000-01-01', updatedAt: '2000-01-01', $set: { memberType: 'ADMIN' }, $inc: { memberPoints: 100 },
     } });
     protectedMember = await verifySignup(response, nick);
@@ -328,7 +380,7 @@ async function main() {
   await check('multipart_signup_upload_uses_actual_disk_storage', async () => {
     const nick = `${prefix}-multipart`;
     const form = new FormData();
-    for (const [key, value] of Object.entries({ memberNick: nick, memberPhone: `${nick}-phone`, memberPassword: password, memberType: 'ADMIN', memberStatus: 'BLOCK', memberPoints: '100' })) form.append(key, value);
+    for (const [key, value] of Object.entries({ memberNick: nick, memberPhone: `${nick}-phone`, memberPassword: password, memberType: 'ADMIN', memberStatus: 'BLOCK', memberPoints: '100', authVersion: '999' })) form.append(key, value);
     form.append('memberImage', new Blob([png], { type: 'image/png' }), 'signup.png');
     multipartMember = await verifySignup(await request('/member/signup', { form }), nick);
     await verifyImage(multipartMember);
@@ -463,6 +515,7 @@ async function main() {
   await authenticationCases({ normal, currentNick, jar, uri: config.MONGO_TEST });
   await cookieAndCsrfCases({ normal, currentNick, jar });
   await uploadCases({ normal, protectedMember, currentNick, jar });
+  await revocationCases({ normal, protectedMember, currentNick });
   assert.equal(safetyBlocks, 0);
 }
 
@@ -470,12 +523,17 @@ async function authenticationCases({ normal, currentNick, jar, uri }) {
   await check('new_login_jwt_has_identity_and_expiry_without_profile_or_authorization_claims', async () => {
     assert.equal((await request('/member/login', { jar, json: { memberNick: currentNick, memberPassword: password } })).status, 200);
     const claims = jwt.decode(decodeURIComponent(jar.value.slice('accessToken='.length)));
-    assert.deepEqual(Object.keys(claims).sort(), ['_id','exp','iat']);
+    assert.deepEqual(Object.keys(claims).sort(), ['_id','av','exp','iat','jti']);
     assert.equal(claims._id, String(normal._id));
   });
   const legacy = jwt.sign({ _id: String(normal._id), memberType: 'ADMIN', memberStatus: 'ACTIVE', memberPoints: 999 }, process.env.SECRET_TOKEN, { expiresIn: 3600 });
-  await check('legacy_jwt_uses_current_database_role_profile_and_password_projection', async () => {
+  await check('legacy_jwt_without_jti_requires_reauthentication', async () => {
     const response = await request('/_smoke/customer-authorized', { method: 'GET', jar: { value: `accessToken=${legacy}` } });
+    assert.equal(response.status, 401);
+  });
+  await check('new_revocable_jwt_ignores_cached_authorization_and_profile_claims', async () => {
+    const token = jwt.sign({ _id: String(normal._id), jti: crypto.randomBytes(32).toString('hex'), av: 0, memberType: 'ADMIN', memberPoints: 999 }, process.env.SECRET_TOKEN, { expiresIn: 3600 });
+    const response = await request('/_smoke/customer-authorized', { method: 'GET', jar: { value: `accessToken=${token}` } });
     assert.equal(response.status, 200);
     assert.equal(response.body.memberType, 'USER');
     assert.equal(response.body.memberPoints, 0);
@@ -484,9 +542,9 @@ async function authenticationCases({ normal, currentNick, jar, uri }) {
   });
   for (const [label, value] of [
     ['missing', ''], ['malformed', 'accessToken=invalid-token'],
-    ['expired', `accessToken=${jwt.sign({ _id: String(normal._id) }, process.env.SECRET_TOKEN, { expiresIn: -1 })}`],
+    ['expired', `accessToken=${jwt.sign({ _id: String(normal._id), jti: crypto.randomBytes(32).toString('hex'), av: 0 }, process.env.SECRET_TOKEN, { expiresIn: -1 })}`],
     ['wrong_signature', `accessToken=${jwt.sign({ _id: String(normal._id) }, crypto.randomBytes(32).toString('hex'), { expiresIn: 3600 })}`],
-    ['missing_account', `accessToken=${jwt.sign({ _id: String(new mongoose.Types.ObjectId()) }, process.env.SECRET_TOKEN, { expiresIn: 3600 })}`],
+    ['missing_account', `accessToken=${jwt.sign({ _id: String(new mongoose.Types.ObjectId()), jti: crypto.randomBytes(32).toString('hex'), av: 0 }, process.env.SECRET_TOKEN, { expiresIn: 3600 })}`],
   ]) {
     await check(`http_${label}_credentials_are_safe_401`, async () => {
       const before = snapshot(await document(normal._id));
@@ -501,11 +559,12 @@ async function authenticationCases({ normal, currentNick, jar, uri }) {
     try {
       const before = snapshot(await document(normal._id));
       const files = await imageFiles();
+      const blockedCookie = jar.value;
       for (const [route, method] of [
         ['/member/detail','GET'], ['/member/update','POST'], ['/member/logout','POST'],
         ['/order/all','GET'], ['/order/create','POST'], [`/order/cancel/${injectedId}`,'POST'],
       ]) {
-        const response = await request(route, { method, jar, ...(method === 'POST' ? { json: { memberDesc: 'Denied edit', orderItems: [] } } : {}) });
+        const response = await request(route, { method, jar: { value: blockedCookie }, ...(method === 'POST' ? { json: { memberDesc: 'Denied edit', orderItems: [] } } : {}) });
         assert.equal(response.status, 403);
         assert.deepEqual(response.body, { code: 403, message: 'You have been blocked, contact the restaurant!' });
       }
@@ -523,7 +582,12 @@ async function authenticationCases({ normal, currentNick, jar, uri }) {
       assert.equal((await document(normal._id)).memberStatus, 'DELETE');
     } finally { await setTestStatus(normal._id, 'ACTIVE'); }
   });
-  await check('restored_active_customer_can_continue_using_an_unexpired_token', async () => {
+  await check('restored_active_customer_requires_new_login_and_old_version_stays_invalid', async () => {
+    stage = 'reactivation_rejects_old_token';
+    assert.equal((await request('/member/detail', { method: 'GET', jar })).status, 401);
+    stage = 'reactivation_allows_new_login';
+    assert.equal((await request('/member/login', { jar, json: { memberNick: currentNick, memberPassword: password } })).status, 200);
+    stage = 'reactivation_accepts_new_token';
     assert.equal((await request('/member/detail', { method: 'GET', jar })).status, 200);
   });
   await check('ordinary_customer_cannot_create_an_admin_session_via_admin_login', async () => {
@@ -678,14 +742,14 @@ async function cookieAndCsrfCases({ normal, currentNick, jar }) {
     assert.equal(await getSession(), undefined);
     assert.equal(logout.cookies.some(cookie => cookie.startsWith('connect.sid=') && /Max-Age=0/i.test(cookie) && /SameSite=Lax/i.test(cookie) && /HttpOnly/i.test(cookie)), true);
   });
-  await check('JWT_logout_clears_matching_cookie_but_copied_token_remains_valid_until_expiry_or_revocation', async () => {
+  await check('JWT_logout_clears_matching_cookie_and_rejects_a_copied_token', async () => {
     const copied = jar.value;
     const logout = await request('/member/logout', { jar });
     assert.equal(logout.status, 200);
     assert.equal(logout.cookies.some(cookie => cookie.startsWith('accessToken=') && /Max-Age=0/i.test(cookie) && /SameSite=Lax/i.test(cookie) && /HttpOnly/i.test(cookie) && /Path=\//i.test(cookie)), true);
     assert.equal(jar.value, '');
     assert.equal((await request('/member/detail', { method: 'GET', jar })).status, 401);
-    assert.equal((await request('/member/detail', { method: 'GET', jar: { value: copied } })).status, 200);
+    assert.equal((await request('/member/detail', { method: 'GET', jar: { value: copied } })).status, 401);
   });
 }
 
@@ -756,13 +820,112 @@ async function uploadCases({ normal, protectedMember, currentNick, jar }) {
   });
 }
 
+async function freshProcess(cookie) {
+  databaseGuard();
+  const token = decodeURIComponent(cookie.slice('accessToken='.length));
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--no-warnings','--require','ts-node/register', path.join(__dirname,'jwt-revocation.worker.cjs'), envTestFile],
+      { cwd: path.resolve(__dirname,'..'), stdio: ['pipe','pipe','pipe'], windowsHide: true });
+    let output = ''; child.stdout.on('data', value => { output += value; }); child.stderr.resume();
+    const timer = setTimeout(() => { child.kill(); reject(new Error('Isolated worker timeout')); }, 30000);
+    child.on('error', () => { clearTimeout(timer); reject(new Error('Isolated worker failed')); });
+    child.on('close', code => { clearTimeout(timer); try { assert.equal(code,0); resolve(JSON.parse(output)); } catch { reject(new Error('Isolated worker verification failed')); } });
+    child.stdin.end(JSON.stringify({ token, secret: process.env.SECRET_TOKEN })); // IPC only, never argv/logs/files.
+  });
+}
+
+async function revocationCases({ normal, protectedMember, currentNick }) {
+  const login = async (nick = currentNick) => {
+    const jar = {}; const response = await request('/member/login', { jar, json: { memberNick: nick, memberPassword: password } });
+    assert.equal(response.status,200); assert.equal(Object.hasOwn(response.body.member,'authVersion'),false); return jar;
+  };
+  let first, second, copied;
+  await check('independent_logins_issue_unique_jti_and_revocable_minimal_claims', async () => {
+    first = await login(); second = await login(); copied = first.value;
+    const a = jwt.decode(decodeURIComponent(first.value.slice(12))), b = jwt.decode(decodeURIComponent(second.value.slice(12)));
+    assert.notEqual(a.jti,b.jti); assert.deepEqual(Object.keys(a).sort(),['_id','av','exp','iat','jti']);
+    assert.equal(a.av,(await document(normal._id)).authVersion);
+  });
+  await check('logout_persists_hash_and_actual_expiration_and_only_revokes_current_login', async () => {
+    const claims = jwt.decode(decodeURIComponent(copied.slice(12)));
+    assert.equal((await request('/member/logout',{jar:first})).status,200);
+    const hash = crypto.createHash('sha256').update(claims.jti).digest('hex');
+    const record = await Revoked.findOne({jtiHash:hash}).lean().exec();
+    assert.ok(record); assert.equal(record.expiresAt.getTime(),claims.exp*1000); assert.equal(String(record.memberId),String(normal._id));
+    assert.deepEqual(Object.keys(record).sort(),['_id','__v','expiresAt','jtiHash','memberId'].sort());
+    assert.equal((await request('/member/detail',{method:'GET',jar:{value:copied}})).status,401);
+    assert.equal((await request('/member/detail',{method:'GET',jar:second})).status,200);
+  });
+  await check('repeated_and_concurrent_logout_are_idempotent_and_unique', async () => {
+    const before = await Revoked.countDocuments({});
+    const repeated = await Promise.all([request('/member/logout',{jar:{value:copied}}),request('/member/logout',{jar:{value:copied}})]);
+    assert.ok(repeated.every(r=>r.status===200)); assert.equal(await Revoked.countDocuments({}),before);
+    const cookie = second.value;
+    const responses = await Promise.all([request('/member/logout',{jar:{value:cookie}}),request('/member/logout',{jar:{value:cookie}})]);
+    assert.ok(responses.every(r=>r.status===200));
+    const hash = crypto.createHash('sha256').update(jwt.decode(decodeURIComponent(cookie.slice(12))).jti).digest('hex');
+    assert.equal(await Revoked.countDocuments({jtiHash:hash}),1);
+  });
+  await check('fresh_node_process_after_restart_rejects_persisted_revocation_and_accepts_independent_login', async () => {
+    const revoked = await freshProcess(copied); assert.deepEqual(revoked,{status:401,isolated:true,writes:0});
+    const current = await login(); const accepted = await freshProcess(current.value); assert.deepEqual(accepted,{status:200,isolated:true,writes:0});
+  });
+  await check('required_unique_and_TTL_indexes_are_initialized_without_waiting_for_TTL_deletion', async () => {
+    require('../src/models/TokenRevocation.service').verifyRevocationIndexes(await Revoked.collection.indexes());
+    const expired = jwt.sign({_id:String(normal._id),jti:crypto.randomBytes(32).toString('hex'),av:(await document(normal._id)).authVersion},process.env.SECRET_TOKEN,{expiresIn:-1});
+    assert.equal((await request('/member/detail',{method:'GET',jar:{value:'accessToken='+expired}})).status,401);
+  });
+  await check('real_server_revocation_write_error_returns_safe_500_without_claiming_success', async () => {
+    const jar = await login(); const claims = jwt.decode(decodeURIComponent(jar.value.slice(12)));
+    faultHash = crypto.createHash('sha256').update(claims.jti).digest('hex');
+    try {
+      const result = await request('/member/logout',{jar});
+      assert.equal(result.status,500); assert.deepEqual(result.body,{code:500,Message:'Something went wrong!'});
+      assert.equal(jar.value,''); assert.equal(realRevocationWriteFaults,1);
+      // No rollback claim: a write-concern error may occur after application of the write.
+    } finally { faultHash = undefined; }
+  });
+  await check('public_profile_cannot_mass_assign_authVersion_or_version_operators', async () => {
+    const jar = await login(), before = await document(normal._id);
+    assert.equal((await request('/member/update',{jar,json:{authVersion:999}})).status,400);
+    assert.equal((await request('/member/update',{jar,json:{memberDesc:'Allowed edit',authVersion:999,$inc:{authVersion:10}}})).status,200);
+    assert.equal((await document(normal._id)).authVersion,before.authVersion);
+  });
+  await check('atomic_account_wide_invalidation_rejects_all_old_JWTs_and_preserves_fresh_login', async () => {
+    const a = await login(), b = await login(), before = await document(normal._id);
+    assert.equal((await request('/_smoke/invalidate-jwt',{json:{id:String(normal._id)}})).status,204);
+    assert.equal((await document(normal._id)).authVersion,before.authVersion+1);
+    for (const jar of [a,b]) assert.equal((await request('/member/detail',{method:'GET',jar})).status,401);
+    const next = await login(); assert.equal((await request('/member/detail',{method:'GET',jar:next})).status,200);
+  });
+  await check('block_delete_and_reactivation_never_revive_previously_invalidated_JWTs', async () => {
+    for (const status of ['BLOCK','DELETE']) {
+      const jar = await login(); await setTestStatus(normal._id,status);
+      assert.equal((await request('/member/detail',{method:'GET',jar})).status,status==='BLOCK'?403:401);
+      await setTestStatus(normal._id,'ACTIVE');
+      assert.equal((await request('/member/detail',{method:'GET',jar})).status,401);
+    }
+  });
+  await check('legacy_member_document_without_authVersion_is_compatible_then_atomic_increment_invalidates_version_zero', async () => {
+    const before = await document(protectedMember._id); assert.equal(before.authVersion,0); databaseGuard();
+    assert.ok(owned.has(String(protectedMember._id)));
+    const setup = await Member.collection.updateOne({_id:protectedMember._id,authVersion:0},{$unset:{authVersion:1}}); assert.equal(setup.matchedCount,1);
+    const jar = await login(before.memberNick); assert.equal((await request('/member/detail',{method:'GET',jar})).status,200);
+    assert.equal((await request('/_smoke/invalidate-jwt',{json:{id:String(protectedMember._id)}})).status,204);
+    assert.equal((await document(protectedMember._id)).authVersion,1);
+    assert.equal((await request('/member/detail',{method:'GET',jar})).status,401);
+  });
+}
+
 async function clean() {
+  cleanupStage = 'http';
   const result = { database_records_deleted: 0, own_records_remaining: 0, temporary_files_deleted: 0, temporary_directory_removed: true };
   if (server) {
     server.closeIdleConnections();
     await new Promise(resolve => server.close(resolve));
   }
   if (sessionStore) {
+    cleanupStage = 'sessions';
     const sessions = await new Promise((resolve, reject) => sessionStore.all((err, values) => err ? reject(err) : resolve(values)));
     result.temporary_sessions_deleted = Object.keys(sessions).length;
     await new Promise((resolve, reject) => sessionStore.clear(err => err ? reject(err) : resolve()));
@@ -770,8 +933,16 @@ async function clean() {
     assert.equal(result.temporary_sessions_remaining, 0);
   }
   if (Member && owned.size) {
+    cleanupStage = 'database';
     databaseGuard();
     const ids = [...owned.keys()].map(id => new mongoose.Types.ObjectId(id));
+    databaseGuard();
+    const revocations = await Revoked.collection.deleteMany({ jtiHash: { $in: [...ownedTokenHashes] }, memberId: { $in: ids } });
+    result.revocation_records_deleted = revocations.deletedCount;
+    result.own_revocations_remaining = await Revoked.countDocuments({ jtiHash: { $in: [...ownedTokenHashes] } });
+    assert.equal(result.own_revocations_remaining,0);
+    result.revocation_count_restored = (await Revoked.countDocuments({})) === revocationBaseline;
+    assert.equal(result.revocation_count_restored,true);
     const filter = { _id: { $in: ids }, memberPhone: { $in: [...phones] } };
     const ownRows = await Member.find(filter).lean().exec();
     for (const row of ownRows) assert.equal(owned.get(String(row._id)), row.memberPhone);
@@ -783,8 +954,14 @@ async function clean() {
     assert.equal(result.own_records_remaining, 0);
     assert.equal(result.total_member_count_restored, true);
   }
-  await mongoose.disconnect();
+  cleanupStage = 'disconnect';
+  assert.equal(require('../src/libs/auth-deadline').authDeadline.pending(), 0);
+  // All HTTP work and owned DB cleanup have finished. Driver 4.3's graceful
+  // socket.end callback can hang on an idle socket already closed by timeout.
+  // Force-close only this test process's client, never a shared live request pool.
+  await mongoose.connection.close(true);
   if (tempRoot) {
+    cleanupStage = 'files';
     const resolved = path.resolve(tempRoot);
     assert.equal(path.dirname(resolved), path.resolve(os.tmpdir()));
     assert.equal(path.basename(resolved).startsWith('bazzar-http-smoke-'), true);
@@ -794,21 +971,33 @@ async function clean() {
     result.temporary_directory_removed = !(await fs.stat(resolved).then(() => true, () => false));
     assert.equal(result.temporary_directory_removed, true);
   }
+  cleanupStage = 'complete';
   return result;
 }
 
+let summaryReported = false;
+process.once('beforeExit', () => {
+  if (!summaryReported) { emit({ result: 'FAIL', cleanup_stage: cleanupStage, reason: 'Missing final cleanup summary' }); process.exitCode = 1; }
+});
 (async () => {
   let passed = false;
   let failedStage;
   try { await main(); passed = true; }
   catch { failedStage = stage; process.exitCode = 1; }
+  // Driver 4.x shutdown callbacks must not be silently abandoned when all handles
+  // have become unreferenced. Keep the process alive until verified cleanup finishes.
+  const keepAlive = setInterval(() => {}, 1000);
+  const watchdog = setTimeout(() => { clearInterval(keepAlive); emit({ result: 'FAIL', cleanup_stage: cleanupStage, reason: 'Cleanup deadline exceeded' }); process.exitCode = 1; }, 45000);
   try { cleanup = await clean(); }
   catch { cleanup = { result: 'FAILED_REQUIRES_REVIEW' }; process.exitCode = 1; }
+  finally { clearInterval(keepAlive); clearTimeout(watchdog); }
+  summaryReported = true;
   emit({
     result: passed && process.exitCode !== 1 ? 'PASS' : 'FAIL',
     passed: outcomes.length, failed: passed ? 0 : 1, failed_stage: failedStage,
     safety_blocks: safetyBlocks, database_write_attempts: writeCount, orphan_uploads_observed: orphanUploadsObserved,
     concurrent_member_write_attempts: concurrentMemberWriteAttempts,
+    real_revocation_write_faults: realRevocationWriteFaults,
     real_http: true, real_database: true, application_operations_mocked: false, cleanup,
   });
 })();

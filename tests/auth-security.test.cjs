@@ -18,11 +18,14 @@ process.env.SECRET_TOKEN = secret;
 const Member = require('../src/schema/Member.model').default;
 const MemberService = require('../src/models/Member.service').default;
 const AuthService = require('../src/models/Auth.service').default;
+const Revocations = require('../src/models/TokenRevocation.service').default;
 const memberController = require('../src/controllers/member.controller').default;
 const adminController = require('../src/controllers/admin.controller').default;
 const router = require('../src/router').default;
 const routerAdmin = require('../src/router-admin').default;
 beforeEach(t => {
+  t.mock.method(Revocations.prototype, 'isRevoked', async () => false);
+  t.mock.method(Revocations.prototype, 'revoke', async () => {});
   t.mock.method(console, 'log', () => {});
   t.mock.method(console, 'error', () => {});
 });
@@ -45,11 +48,11 @@ function response() {
 function currentMember(t, value, error) {
   return t.mock.method(Member, 'findById', (memberId, projection) => {
     assert.equal(String(memberId), id);
-    assert.deepEqual(projection, { memberPassword: 0 });
-    return { lean: () => ({ exec: async () => { if (error) throw error; return value; } }) };
+    assert.equal(projection, undefined);
+    return { select() { return this; }, read() { return this; }, readConcern() { return this; }, maxTimeMS() { return this; }, lean: () => ({ exec: async () => { if (error) throw error; return value; } }) };
   });
 }
-const token = (claims = { _id: id }, options = {}) => jwt.sign(claims, secret, {
+const token = (claims = { _id: id }, options = {}) => jwt.sign(typeof claims === 'object' ? { jti: crypto.randomBytes(32).toString('hex'), av: 0, ...claims } : claims, secret, {
   algorithm: 'HS256', ...(typeof claims === 'object' ? { expiresIn: 3600 } : {}), ...options,
 });
 const unexpectedQuery = () => assert.fail('Unexpected database query');
@@ -73,14 +76,15 @@ for (const result of ['error', 'redirect']) {
 test('new JWT contains identity and expiry only, even if the input contains sensitive fields', async () => {
   const signed = await new AuthService().createToken(fixture({ memberPassword: 'sensitive-test-hash', memberAddress: 'private-test-address' }));
   const claims = jwt.verify(signed, secret, { algorithms: ['HS256'] });
-  assert.deepEqual(Object.keys(claims).sort(), ['_id', 'exp', 'iat']);
+  assert.deepEqual(Object.keys(claims).sort(), ['_id', 'av', 'exp', 'iat', 'jti']);
+  assert.match(claims.jti, /^[a-f0-9]{64}$/); assert.equal(claims.av, 0);
   assert.equal(claims._id, id);
   assert.equal(claims.exp - claims.iat, 86400);
 });
 
-test('legacy JWT remains usable as identity but its cached role, status and profile are discarded', async () => {
-  const claims = await new AuthService().checkAuth(token(fixture({ memberType: 'ADMIN', memberPoints: 999 })));
-  assert.deepEqual(claims, { _id: id });
+test('legacy JWT without revocable identity requires reauthentication despite cached authorization claims', async () => {
+  const legacy = jwt.sign(fixture({ memberType: 'ADMIN', memberPoints: 999 }), secret, { expiresIn: 3600 });
+  await assert.rejects(new AuthService().checkAuth(legacy), { code: 401 });
 });
 
 test('missing signing secret fails closed without exposing a library error', async () => {
@@ -97,7 +101,7 @@ for (const [name, credential] of [
   ['expired', token({ _id: id }, { expiresIn: -1 })],
   ['not yet valid', token({ _id: id }, { notBefore: 3600 })],
   ['wrong signature', jwt.sign({ _id: id }, crypto.randomBytes(32).toString('hex'))],
-  ['missing expiry', jwt.sign({ _id: id }, secret)],
+  ['missing expiry', jwt.sign({ _id: id, jti: crypto.randomBytes(32).toString('hex'), av: 0 }, secret)],
   ['wrong algorithm', token({ _id: id }, { algorithm: 'HS512' })],
   ['missing identity', token({ memberType: 'ADMIN' })],
   ['invalid identity', token({ _id: { $ne: null } })],
@@ -216,7 +220,7 @@ test('admin session refreshes current role, status and EJS locals without a pass
 
 test('administrator demotion takes effect on the next request with the same session', async t => {
   let current = fixture({ memberType: 'ADMIN' });
-  t.mock.method(Member, 'findById', () => ({ lean: () => ({ exec: async () => current }) }));
+  t.mock.method(Member, 'findById', () => ({ select() { return this; }, read() { return this; }, readConcern() { return this; }, maxTimeMS() { return this; }, lean: () => ({ exec: async () => current }) }));
   const req = { session: { member: fixture({ memberType: 'ADMIN' }) } };
   let next = 0;
   await adminController.verifyAdminSession(req, response(), () => { next++; });
@@ -268,10 +272,13 @@ test('failed admin login clears previously cached member data', async t => {
 });
 
 test('all existing protected customer and admin routes retain their authorization middleware first', () => {
-  for (const routePath of ['/member/detail','/member/update','/member/logout','/order/create','/order/all','/order/cancel/:id']) {
+  for (const routePath of ['/member/detail','/member/update','/order/create','/order/all','/order/cancel/:id']) {
     const route = router.stack.find(layer => layer.route?.path === routePath).route;
     assert.equal(route.stack[0].handle, memberController.verifyAuth);
   }
+  const logout = router.stack.find(layer => layer.route?.path === '/member/logout').route;
+  assert.equal(logout.stack.length, 1);
+  assert.equal(logout.stack[0].handle, memberController.logout); // Validates credentials/status/version and persists idempotent revocation itself.
   for (const routePath of ['/','/product/create','/product/update/:id','/product/delete/:id','/product/all','/order/all','/order/update/:id']) {
     const route = routerAdmin.stack.find(layer => layer.route?.path === routePath).route;
     assert.equal(route.stack[0].handle, adminController.verifyAdminSession);
